@@ -1,6145 +1,4297 @@
 import OMAStatements.S_oeis_a393317
+import Mathlib
 
-/-!
-# Proof of OEIS A393317 (Worst-case halting times of all 4,096 Wolfram (2,2) Turing machines)
 
-We prove M. F. Hasler's 2026 conjecture for all 4,096 two-state, two-symbol Wolfram Turing
-machines on one-sided n-bit binary inputs (n >= 1):
-1. Machines 378 and 1351 attain exact worst-case runtime 2^(n+2) - 3 on all-ones inputs 2^n - 1.
-2. Machine 1447 attains exact worst-case runtime 2*(n+2)^2 - 1 on all-ones inputs 2^n - 1.
-3. Across all 4,096 rules, the maximum halting time on n-bit inputs is 2*(n+2)^2 - 1 for
-   1 <= n <= 4 and 2^(n+2) - 3 for n >= 5.
-
-## Proof Architecture
-- **Sections 1-2 (2,620 rules)**: Five O(1) symbolic machine classes proved universally
-  (1-step halters, no-outward divergers, single-state A machines, absorbing-state B machines
-  including exact allOnesWorst for rule 1447, and Mechanism-A quadratic machines via W1).
-- **Sections 3-5 (19 special rules)**: Exact proofs for the 8 exponential binary counters
-  (including exact allOnesWorst for 378 and 1351), 5 linear machines, and 6 Mechanism-B
-  quadratic machines (shared Phase-1 potential + Phase-2 bounce recurrences + small-n checks).
-- **Sections 6-7 (1,457 rules)**: Sound abstract-interpretation certificate engine over
-  32-, 144-, and 624-state finite tape abstractions with monotonic multi-phase linear
-  potentials, verified in Lean's kernel via split balanced BSTs (`decide`, no `native_decide`).
--/
-
-namespace A393317Proof
+namespace V11SoundTest
 
 open OMA.S_oeis_a393317
 
-/-! ## Section 1: Bounds, Runs, and Tape Measures -/
+lemma runs_pos {rule : ℕ} {c : Config} {k : ℕ} {z : Option Config}
+    (h : Runs rule c k z) : 1 ≤ k := by
+  cases h <;> omega
 
-def bound (n : ℕ) : ℕ :=
-  if n < 5 then 2 * (n + 2) ^ 2 - 1 else 2 ^ (n + 2) - 3
+lemma runs_of_step_none {rule : ℕ} {c : Config} {k : ℕ} {z : Option Config}
+    (hs : step rule c = none) (hr : Runs rule c k z) : k = 1 ∧ z = none := by
+  cases hr with
+  | one => exact ⟨rfl, hs⟩
+  | more h1 _ => rw [hs] at h1; cases h1
 
-lemma le_quad_sub_one {X n : ℕ} (h : X + 1 ≤ 2 * (n + 2) * (n + 2)) :
-    X ≤ 2 * (n + 2) ^ 2 - 1 := by
-  have hsq : 2 * (n + 2) ^ 2 = 2 * (n + 2) * (n + 2) := by ring
-  omega
+lemma runs_of_step_some {rule : ℕ} {c d : Config} {k : ℕ} {z : Option Config}
+    (hs : step rule c = some d) (hr : Runs rule c k z) :
+    (k = 1 ∧ z = some d) ∨ (∃ t, k = t + 1 ∧ Runs rule d t z) := by
+  cases hr with
+  | one => exact Or.inl ⟨rfl, hs⟩
+  | more h1 h2 =>
+    rw [hs] at h1; injection h1 with hd; subst hd
+    exact Or.inr ⟨_, rfl, h2⟩
 
-lemma quad_le_exp_five {n : ℕ} (hn : 5 ≤ n) : 2 * (n + 2) ^ 2 - 1 ≤ 2 ^ (n + 2) - 3 := by
-  induction n, hn using Nat.le_induction with
-  | base => norm_num
-  | succ k hk ih =>
-    have hpow : 4 * k + 10 ≤ 2 ^ (k + 2) := by
-      clear ih
-      induction k, hk using Nat.le_induction with
-      | base => norm_num
-      | succ m hm ihm =>
-        have h1 : 4 ≤ 2 ^ (m + 2) := by
-          have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ m + 2 by omega)
-          omega
-        calc 4 * (m + 1) + 10 = (4 * m + 10) + 4 := by ring
-          _ ≤ 2 ^ (m + 2) + 2 ^ (m + 2) := by omega
-          _ = 2 ^ (m + 1 + 2) := by ring
-    have hge : 3 ≤ 2 ^ (k + 2) := by
-      have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ k + 2 by omega)
-      omega
-    have hexp : 2 ^ (k + 1 + 2) = 2 ^ (k + 2) + 2 ^ (k + 2) := by ring
-    have hq : 2 * (k + 1 + 2) ^ 2 = 2 * (k + 2) ^ 2 + (4 * k + 10) := by ring
-    omega
+lemma runs_of_step_some_none {rule : ℕ} {c d : Config} {k : ℕ}
+    (hs : step rule c = some d) (hr : Runs rule c k none) :
+    ∃ t, k = t + 1 ∧ Runs rule d t none := by
+  rcases runs_of_step_some hs hr with ⟨_, h⟩ | h
+  · cases h
+  · exact h
 
-lemma le_bound_of_quad {n k : ℕ} (hk : k ≤ 2 * (n + 2) ^ 2 - 1) : k ≤ bound n := by
-  unfold bound
-  split_ifs with h
-  · exact hk
-  · exact hk.trans (quad_le_exp_five (by omega))
-
-lemma le_bound_of_exp {n k : ℕ} (hn : 0 < n) (hk : k ≤ 2 ^ (n + 2) - 3) : k ≤ bound n := by
-  unfold bound
-  split_ifs with h
-  · interval_cases n <;> omega
-  · exact hk
-
-lemma le_bound_of_linear5 {c s n : ℕ} (h5 : c + 5 * s ≤ 125) (hs : s ≤ 128) (hn : 5 ≤ n) :
-    c + s * n ≤ bound n := by
-  have hge : c + s * n ≤ 2 ^ (n + 2) - 3 := by
-    induction n, hn using Nat.le_induction with
-    | base => omega
-    | succ k hk ih =>
-      have h128 : 128 ≤ 2 ^ (k + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 7 ≤ k + 2 by omega)
-        simpa using this
-      have hexp : 2 ^ (k + 1 + 2) = 2 ^ (k + 2) + 2 ^ (k + 2) := by ring
-      have hmul : s * (k + 1) = s * k + s := by ring
-      omega
-  unfold bound
-  split_ifs with h
-  · omega
-  · exact hge
-
-lemma le_bound_of_linear1 {c s n : ℕ}
-    (h1 : c + s ≤ 17) (h2 : c + 2 * s ≤ 31) (h3 : c + 3 * s ≤ 49)
-    (h4 : c + 4 * s ≤ 71) (h5 : c + 5 * s ≤ 125) (hs : s ≤ 128) (hn : 0 < n) :
-    c + s * n ≤ bound n := by
-  by_cases hlt : n < 5
-  · unfold bound
-    rw [if_pos hlt]
-    interval_cases n <;> omega
-  · exact le_bound_of_linear5 h5 hs (by omega)
-
-/-! ### Runs lemmas -/
-
-lemma Runs.trans' {r : ℕ} {c d : Config} {t s : ℕ} {z : Option Config}
-    (h1 : Runs r c t (some d)) (h2 : Runs r d s z) : Runs r c (t + s) z := by
-  generalize hz : (some d : Option Config) = w at h1
-  induction h1 generalizing d with
-  | one c' =>
-    rw [Nat.one_add]
-    exact Runs.more hz.symm h2
+lemma runs_det_aux {rule : ℕ} {c : Config} {k₁ : ℕ} {z : Option Config}
+    (h₁ : Runs rule c k₁ z) (hz : z = none) {k₂ : ℕ} (h₂ : Runs rule c k₂ none) :
+    k₁ = k₂ := by
+  induction h₁ generalizing k₂ with
+  | one c => exact (runs_of_step_none hz h₂).1.symm
   | more hs _ ih =>
-    rw [Nat.add_right_comm]
-    exact Runs.more hs (ih h2 hz)
-
-lemma Runs.inv_halt_aux {r : ℕ} {c : Config} {k : ℕ} {z : Option Config}
-    (h : Runs r c k z) (hz : z = none) :
-    (k = 1 ∧ step r c = none) ∨ (∃ d t, k = t + 1 ∧ step r c = some d ∧ Runs r d t none) := by
-  cases h with
-  | one => exact Or.inl ⟨rfl, hz⟩
-  | more hs hr => exact Or.inr ⟨_, _, rfl, hs, hz ▸ hr⟩
-
-lemma Runs.inv_halt {r : ℕ} {c : Config} {k : ℕ} (h : Runs r c k none) :
-    (k = 1 ∧ step r c = none) ∨ (∃ d t, k = t + 1 ∧ step r c = some d ∧ Runs r d t none) :=
-  Runs.inv_halt_aux h rfl
-
-lemma Runs.split {r : ℕ} {c d : Config} {t k : ℕ}
-    (h1 : Runs r c t (some d)) (h2 : Runs r c k none) :
-    ∃ k', k = t + k' ∧ Runs r d k' none := by
-  generalize hz : (some d : Option Config) = w at h1
-  induction h1 generalizing d k with
-  | one c' =>
-    rcases Runs.inv_halt h2 with ⟨_, hnone⟩ | ⟨d', t', hk, hs, hr⟩
-    · rw [← hz] at hnone; cases hnone
-    · rw [← hz] at hs; injection hs with hdd; subst hdd
-      exact ⟨t', by omega, hr⟩
-  | more hs _ ih =>
-    rcases Runs.inv_halt h2 with ⟨_, hnone⟩ | ⟨d', t', hk, hs', hr⟩
-    · rw [hs] at hnone; cases hnone
-    · rw [hs] at hs'; injection hs' with hdd; subst hdd
-      obtain ⟨k', hk', hrem⟩ := ih hr hz
-      exact ⟨k', by omega, hrem⟩
-
-lemma Runs.det_halt {r : ℕ} {c : Config} {k1 k2 : ℕ}
-    (h1 : Runs r c k1 none) (h2 : Runs r c k2 none) : k1 = k2 := by
-  generalize hz1 : (none : Option Config) = z1 at h1
-  induction h1 generalizing k2 with
-  | one c' =>
-    rcases Runs.inv_halt h2 with ⟨hk2, _⟩ | ⟨_, _, _, hs, _⟩
-    · exact hk2.symm
-    · rw [← hz1] at hs; cases hs
-  | more hs _ ih =>
-    rcases Runs.inv_halt h2 with ⟨_, hnone⟩ | ⟨d', t', hk2, hs', hr⟩
-    · rw [hs] at hnone; cases hnone
-    · rw [hs] at hs'; injection hs' with hdd; subst hdd
-      rw [ih hr hz1, hk2]
-
-lemma Runs.never_halts {r : ℕ} (I : Config → Prop)
-    (hstep : ∀ c, I c → ∃ d, step r c = some d ∧ I d)
-    {c : Config} {k : ℕ} (hc : I c) (hrun : Runs r c k none) : False := by
-  generalize hz : (none : Option Config) = z at hrun
-  induction hrun with
-  | one c' =>
-    obtain ⟨d, hd, _⟩ := hstep c' hc
-    rw [hd] at hz
-    cases hz
-  | more hs _ ih =>
-    obtain ⟨d, hd, hId⟩ := hstep _ hc
-    rw [hs] at hd
-    injection hd with hdd
-    subst hdd
-    exact ih hId hz
-
-lemma Runs.potential {r : ℕ} (P D : Config → Prop) (Φ : Config → ℕ)
-    (hD : ∀ c, D c → ∃ d, step r c = some d ∧ D d)
-    (hstep : ∀ c, P c → ¬ D c →
-      (step r c = none → 1 ≤ Φ c) ∧
-      (∀ d, step r c = some d → P d ∧ (D d ∨ Φ d + 1 ≤ Φ c)))
-    {c : Config} {k : ℕ} (hP : P c) (hrun : Runs r c k none) : k ≤ Φ c := by
-  generalize hz : (none : Option Config) = z at hrun
-  induction hrun with
-  | one c' =>
-    by_cases hDc : D c'
-    · exact False.elim (Runs.never_halts D hD hDc (hz ▸ Runs.one c'))
-    · exact (hstep c' hP hDc).1 hz.symm
-  | more hs hr ih =>
-    rename_i c' d' t' _
-    by_cases hDc : D c'
-    · exact False.elim (Runs.never_halts D hD hDc (Runs.more hs (hz ▸ hr)))
-    · obtain ⟨hPd, hdec⟩ := (hstep c' hP hDc).2 d' hs
-      rcases hdec with hDd | hle
-      · exact False.elim (Runs.never_halts D hD hDd (hz ▸ hr))
-      · have := ih hPd hz
-        omega
-
-lemma replicate_append_cons {α : Type*} (k : ℕ) (w : α) (L : List α) :
-    List.replicate k w ++ (w :: L) = List.replicate (k + 1) w ++ L := by
-  induction k with
-  | zero => rfl
-  | succ m ih => simp [List.replicate_succ, ih]
-
-/-! ### Tape Measures -/
-
-def hLen : ℕ → ℕ
-  | 0 => 1
-  | 1 => 1
-  | n + 2 => hLen ((n + 2) / 2) + 1
-
-def popc : ℕ → ℕ
-  | 0 => 0
-  | n + 1 => (n + 1) % 2 + popc ((n + 1) / 2)
-
-def hZeros (h : ℕ) : ℕ := hLen h - popc h
-
-def bitlen : ℕ → ℕ
-  | 0 => 0
-  | n + 1 => bitlen ((n + 1) / 2) + 1
-
-def hZStrict (h : ℕ) : ℕ := bitlen h - popc h
-
-def c0 (L : List Bool) : ℕ := L.count false
-def c1 (L : List Bool) : ℕ := L.count true
-
-lemma hLen_ge_one (h : ℕ) : 1 ≤ hLen h := by
-  match h with
-  | 0 => simp [hLen]
-  | 1 => simp [hLen]
-  | n + 2 => simp [hLen]
-
-lemma hLen_div2 {h : ℕ} (hh : 2 ≤ h) : hLen h = hLen (h / 2) + 1 := by
-  obtain ⟨k, rfl⟩ := Nat.exists_eq_add_of_le' hh
-  rw [hLen]
-
-lemma hLen_two_mul_add {h b : ℕ} (hh : 1 ≤ h) (hb : b < 2) :
-    hLen (2 * h + b) = hLen h + 1 := by
-  have hge : 2 ≤ 2 * h + b := by omega
-  rw [hLen_div2 hge]
-  have hdiv : (2 * h + b) / 2 = h := by omega
-  rw [hdiv]
-
-lemma popc_two_mul_add (h : ℕ) {b : ℕ} (hb : b < 2) :
-    popc (2 * h + b) = b + popc h := by
-  by_cases hz : 2 * h + b = 0
-  · have hh : h = 0 := by omega
-    have hb0 : b = 0 := by omega
-    subst hh; subst hb0; simp [popc]
-  · obtain ⟨m, hm⟩ := Nat.exists_eq_succ_of_ne_zero hz
-    rw [Nat.succ_eq_add_one] at hm
-    rw [hm, popc, ← hm]
-    have hmod : (2 * h + b) % 2 = b := by omega
-    have hdiv : (2 * h + b) / 2 = h := by omega
-    rw [hmod, hdiv]
-
-lemma popc_div2 (h : ℕ) : popc h = h % 2 + popc (h / 2) := by
-  have h1 := popc_two_mul_add (h / 2) (Nat.mod_lt h (by norm_num))
-  have h2 : 2 * (h / 2) + h % 2 = h := Nat.div_add_mod h 2
-  rw [h2] at h1
-  exact h1
-
-lemma popc_le_bitlen (h : ℕ) : popc h ≤ bitlen h := by
-  induction h using Nat.strong_induction_on with
-  | h n ih =>
-    match n with
-    | 0 => simp [popc, bitlen]
-    | m + 1 =>
-      rw [popc, bitlen]
-      have hlt : (m + 1) / 2 < m + 1 := Nat.div_lt_self (by omega) (by norm_num)
-      have := ih _ hlt
-      omega
-
-lemma bitlen_le_hLen (h : ℕ) : bitlen h ≤ hLen h := by
-  induction h using Nat.strong_induction_on with
-  | h n ih =>
-    match n with
-    | 0 => simp [bitlen, hLen]
-    | 1 => simp [bitlen, hLen]
-    | m + 2 =>
-      rw [hLen, show m + 2 = (m + 1) + 1 from rfl, bitlen]
-      have hlt : (m + 1 + 1) / 2 < m + 2 := Nat.div_lt_self (by omega) (by norm_num)
-      have := ih _ hlt
-      have heq : m + 1 + 1 = m + 2 := rfl
-      rw [heq] at this ⊢
-      omega
-
-lemma popc_le_hLen (h : ℕ) : popc h ≤ hLen h :=
-  (popc_le_bitlen h).trans (bitlen_le_hLen h)
-
-lemma hZeros_add_popc (h : ℕ) : hZeros h + popc h = hLen h :=
-  Nat.sub_add_cancel (popc_le_hLen h)
-
-lemma bitlen_eq_hLen {h : ℕ} (hh : 0 < h) : bitlen h = hLen h := by
-  induction h using Nat.strong_induction_on with
-  | h n ih =>
-    match n with
-    | 0 => omega
-    | 1 => simp [bitlen, hLen]
-    | m + 2 =>
-      rw [bitlen, hLen]
-      have hlt : (m + 2) / 2 < m + 2 := Nat.div_lt_self (by omega) (by norm_num)
-      have hpos : 0 < (m + 2) / 2 := by omega
-      rw [ih _ hlt hpos]
-
-lemma bitlen_two_mul_add {h b : ℕ} (hb : b < 2) (hpos : 0 < 2 * h + b) :
-    bitlen (2 * h + b) = bitlen h + 1 := by
-  obtain ⟨m, hm⟩ := Nat.exists_eq_succ_of_ne_zero (by omega : 2 * h + b ≠ 0)
-  rw [Nat.succ_eq_add_one] at hm
-  rw [hm, bitlen, ← hm]
-  have hdiv : (2 * h + b) / 2 = h := by omega
-  rw [hdiv]
-
-lemma bitlen_le_of_lt_pow {h n : ℕ} (hh : h < 2 ^ n) : bitlen h ≤ n := by
-  induction n generalizing h with
-  | zero =>
-    have : h = 0 := by omega
-    subst this; simp [bitlen]
-  | succ m ih =>
-    match h with
-    | 0 => simp [bitlen]
-    | k + 1 =>
-      rw [bitlen]
-      have hdiv : (k + 1) / 2 < 2 ^ m := by
-        have : 2 ^ (m + 1) = 2 * 2 ^ m := by ring
-        omega
-      have := ih hdiv
-      omega
-
-lemma lt_two_pow_bitlen (q : ℕ) : q < 2 ^ bitlen q := by
-  induction q using Nat.strong_induction_on with
-  | h m ih =>
-    match m with
-    | 0 => simp [bitlen]
-    | m' + 1 =>
-      rw [bitlen]
-      have hlt : (m' + 1) / 2 < m' + 1 := Nat.div_lt_self (by omega) (by norm_num)
-      have := ih _ hlt
-      have : 2 ^ (bitlen ((m' + 1) / 2) + 1) = 2 * 2 ^ bitlen ((m' + 1) / 2) := by ring
-      omega
-
-lemma hLen_le_of_lt_pow {h n : ℕ} (hn : 0 < n) (hh : h < 2 ^ n) : hLen h ≤ n := by
-  by_cases h0 : h = 0
-  · subst h0; simp [hLen]; omega
-  · rw [← bitlen_eq_hLen (by omega)]
-    exact bitlen_le_of_lt_pow hh
-
-lemma c0_add_c1 (L : List Bool) : c0 L + c1 L = L.length := by
-  induction L with
-  | nil => simp [c0, c1]
-  | cons b L ih =>
-    cases b
-    · simp only [c0, c1, List.count_cons_self, List.count_cons_of_ne (by decide : false ≠ true), List.length_cons] at ih ⊢; omega
-    · simp only [c0, c1, List.count_cons_self, List.count_cons_of_ne (by decide : true ≠ false), List.length_cons] at ih ⊢; omega
-
-lemma hLen_out_ge2 {h : ℕ} (hh : 2 ≤ h) (w b : Bool) :
-    hLen (2 * (2 * (h / 2) + w.toNat) + b.toNat) = hLen h + 1 := by
-  have h1 : 1 ≤ h / 2 := by omega
-  have h2 : 1 ≤ 2 * (h / 2) + w.toNat := by omega
-  rw [hLen_two_mul_add h2 (by cases b <;> decide)]
-  rw [hLen_two_mul_add h1 (by cases w <;> decide)]
-  rw [hLen_div2 hh]
-
-lemma hLen_out_le (h : ℕ) (w b : Bool) :
-    hLen (2 * (2 * (h / 2) + w.toNat) + b.toNat) ≤ hLen h + 1 := by
-  by_cases hh : 2 ≤ h
-  · rw [hLen_out_ge2 hh w b]
-  · interval_cases h <;> cases w <;> cases b <;> simp [hLen]
-
-lemma popc_out (h : ℕ) (w b : Bool) :
-    popc (2 * (2 * (h / 2) + w.toNat) + b.toNat) + h % 2 = popc h + w.toNat + b.toNat := by
-  rw [popc_two_mul_add _ (by cases b <;> decide)]
-  rw [popc_two_mul_add _ (by cases w <;> decide)]
-  have := popc_div2 h
-  omega
-
-/-! ### Weighted 1-bit potential `W1` for Mechanism A and B46 -/
-
-def W1aux (o : ℕ) : ℕ → ℕ
-  | 0 => 0
-  | n + 1 => (if (n + 1) % 2 = 1 then o else 0) + W1aux (o + 1) ((n + 1) / 2)
-
-def W1 (L : List Bool) (h : ℕ) : ℕ := W1aux (L.length + 1) h
-
-lemma W1aux_two_mul_add (o h : ℕ) {b : ℕ} (hb : b < 2) :
-    W1aux o (2 * h + b) = (if b = 1 then o else 0) + W1aux (o + 1) h := by
-  by_cases hz : 2 * h + b = 0
-  · have hh : h = 0 := by omega
-    have hb0 : b = 0 := by omega
-    subst hh; subst hb0; simp [W1aux]
-  · obtain ⟨m, hm⟩ := Nat.exists_eq_succ_of_ne_zero hz
-    rw [Nat.succ_eq_add_one] at hm
-    rw [hm, W1aux, ← hm]
-    have hmod : (2 * h + b) % 2 = b := by omega
-    have hdiv : (2 * h + b) / 2 = h := by omega
-    rw [hmod, hdiv]
-
-lemma W1aux_div2 (o h : ℕ) :
-    W1aux o h = (if h % 2 = 1 then o else 0) + W1aux (o + 1) (h / 2) := by
-  have h1 := W1aux_two_mul_add o (h / 2) (Nat.mod_lt h (by norm_num))
-  have h2 : 2 * (h / 2) + h % 2 = h := Nat.div_add_mod h 2
-  rw [h2] at h1
-  exact h1
-
-lemma W1_in (L : List Bool) (w : Bool) (h : ℕ) :
-    W1 (w :: L) (h / 2) + (if h % 2 = 1 then L.length + 1 else 0) = W1 L h := by
-  simp only [W1, List.length_cons]
-  have := W1aux_div2 (L.length + 1) h
-  omega
-
-lemma W1_out_write0 (L : List Bool) (b : Bool) {h : ℕ} (hodd : h % 2 = 1) :
-    W1 L (2 * (2 * (h / 2) + 0) + b.toNat) + 1 ≤ W1 (b :: L) h := by
-  simp only [W1, List.length_cons]
-  rw [W1aux_two_mul_add _ _ (by cases b <;> decide)]
-  rw [W1aux_two_mul_add _ _ (by norm_num : 0 < 2)]
-  have h1 := W1aux_div2 (L.length + 1 + 1) h
-  rw [hodd] at h1
-  simp only [↓reduceIte] at h1
-  cases b <;> simp <;> omega
-
-lemma W1_out_any (L : List Bool) (w b : Bool) (h : ℕ) :
-    W1 L (2 * (2 * (h / 2) + w.toNat) + b.toNat) ≤ W1 (b :: L) h + (L.length + 2) + (L.length + 1) := by
-  simp only [W1, List.length_cons]
-  rw [W1aux_two_mul_add _ _ (by cases b <;> decide)]
-  rw [W1aux_two_mul_add _ _ (by cases w <;> decide)]
-  have h1 := W1aux_div2 (L.length + 1 + 1) h
-  cases w <;> cases b <;> simp at h1 ⊢ <;> omega
-
-lemma two_mul_W1aux_le {o h n : ℕ} (hh : h < 2 ^ n) :
-    2 * W1aux o h ≤ n * (2 * o + n - 1) := by
-  induction n generalizing o h with
-  | zero =>
-    have : h = 0 := by omega
-    subst this; simp [W1aux]
-  | succ m ih =>
-    rw [W1aux_div2 o h]
-    have hdiv : h / 2 < 2 ^ m := by
-      have : 2 ^ (m + 1) = 2 * 2 ^ m := by ring
-      omega
-    have hih := ih (o := o + 1) hdiv
-    have hbit : (if h % 2 = 1 then o else 0) ≤ o := by split_ifs <;> omega
-    have hcalc : (m + 1) * (2 * o + (m + 1) - 1) = 2 * o + m * (2 * (o + 1) + m - 1) := by
-      cases m with
-      | zero => simp
-      | succ k =>
-        have h1 : 2 * (o + 1) + (k + 1) - 1 = 2 * o + k + 2 := by omega
-        have h2 : 2 * o + (k + 1 + 1) - 1 = 2 * o + k + 1 := by omega
-        rw [h1, h2]; ring
-    omega
-
-lemma two_mul_W1_nil_le {h n : ℕ} (hh : h < 2 ^ n) :
-    2 * W1 [] h ≤ n * (n + 1) := by
-  have := two_mul_W1aux_le (o := 1) hh
-  simp only [W1, List.length_nil]
-  cases n with
-  | zero => simp at this ⊢; exact this
-  | succ m =>
-    have h1 : 2 * 1 + (m + 1) - 1 = m + 2 := by omega
-    rw [h1] at this
-    exact this
-
-/-! ## Section 2: O(1) Symbolic Classes (2,620 / 4,096 rules) -/
-
-def trDigit (rule : ℕ) (sb : Bool) (rd : ℕ) : ℕ :=
-  rule / 8 ^ ((if sb then 0 else 2) + rd) % 8
-
-def trStateB (rule : ℕ) (sb : Bool) (rd : ℕ) : Bool :=
-  decide (4 ≤ trDigit rule sb rd)
-
-def trWrite (rule : ℕ) (sb : Bool) (rd : ℕ) : Bool :=
-  decide (2 ≤ trDigit rule sb rd % 4)
-
-def trOut (rule : ℕ) (sb : Bool) (rd : ℕ) : Bool :=
-  decide (trDigit rule sb rd % 2 = 1)
-
-lemma step_eq_if (rule : ℕ) (c : Config) :
-    step rule c =
-      if trOut rule c.stateB (c.high % 2) then
-        outward (trStateB rule c.stateB (c.high % 2))
-          (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) c.lower
-      else
-        some ⟨trStateB rule c.stateB (c.high % 2),
-          trWrite rule c.stateB (c.high % 2) :: c.lower, c.high / 2⟩ := by
-  unfold step trOut trStateB trWrite trDigit
-  simp only [decide_eq_true_eq]
-
-/-! ### Class 0a: 1-step halters (A0.out ∧ A1.out, 1,024 rules) -/
-
-def is1Step (rule : ℕ) : Bool :=
-  trOut rule false 0 && trOut rule false 1
-
-lemma bound_of_is1Step {rule n input k : ℕ}
-    (h1 : is1Step rule = true) (hrun : Runs rule ⟨false, [], input⟩ k none) :
-    k ≤ bound n := by
-  simp only [is1Step, Bool.and_eq_true] at h1
-  have hstep : step rule ⟨false, [], input⟩ = none := by
-    rw [step_eq_if]
-    have hmod : input % 2 = 0 ∨ input % 2 = 1 := by omega
-    rcases hmod with hm | hm <;> simp [hm, h1.1, h1.2, outward]
-  have heq : k = 1 := Runs.det_halt hrun (hstep ▸ Runs.one _)
-  subst heq
-  exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-
-/-! ### Class 0b: No reachable outward transitions (448 rules) -/
-
-def isNoOut (rule : ℕ) : Bool :=
-  !trOut rule false 0 && !trOut rule false 1 &&
-  ((!trStateB rule false 0 && !trStateB rule false 1) ||
-   (!trOut rule true 0 && !trOut rule true 1))
-
-lemma never_of_isNoOut {rule input k : ℕ}
-    (hno : isNoOut rule = true) (hrun : Runs rule ⟨false, [], input⟩ k none) : False := by
-  simp only [isNoOut, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hno
-  obtain ⟨⟨ha0, ha1⟩, hrest⟩ := hno
-  rcases hrest with ⟨hsa0, hsa1⟩ | ⟨hb0, hb1⟩
-  · refine Runs.never_halts (fun c => c.stateB = false) ?_ rfl hrun
-    intro c hc
-    rw [step_eq_if, hc]
-    have hmod : c.high % 2 = 0 ∨ c.high % 2 = 1 := by omega
-    rcases hmod with hm | hm <;> simp [hm, ha0, ha1, hsa0, hsa1]
-  · refine Runs.never_halts (fun _ => True) ?_ trivial hrun
-    intro c _
-    rw [step_eq_if]
-    have hmod : c.high % 2 = 0 ∨ c.high % 2 = 1 := by omega
-    cases hc : c.stateB <;> rcases hmod with hm | hm <;> simp [hm, ha0, ha1, hb0, hb1]
-
-/-! ### Class 0e: Mechanism A (¬A0.out ∧ ¬B0.out ∧ ¬A1.w ∧ ¬B1.w, 256 rules) -/
-
-def isMechA (rule : ℕ) : Bool :=
-  !trOut rule false 0 && !trOut rule true 0 &&
-  !trWrite rule false 1 && !trWrite rule true 1
-
-lemma bound_of_isMechA {rule n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hm : isMechA rule = true) (hrun : Runs rule ⟨false, [], input⟩ k none) :
-    k ≤ bound n := by
-  simp only [isMechA, Bool.and_eq_true, Bool.not_eq_true'] at hm
-  obtain ⟨⟨⟨h0a, h0b⟩, hw1a⟩, hw1b⟩ := hm
-  have hpot : k ≤ 2 * W1 [] input + hLen input := by
-    refine Runs.potential (fun _ => True) (fun c => c.high = 0)
-      (fun c => 2 * W1 c.lower c.high + hLen c.high) ?_ ?_ trivial hrun
-    · intro c hc
-      rw [step_eq_if, hc]
-      cases c.stateB <;> simp [h0a, h0b]
-    · intro c _ hnz
-      have hpos : 0 < c.high := by omega
-      constructor
-      · intro _
-        have := hLen_ge_one c.high
-        omega
-      · intro d hd
-        refine ⟨trivial, ?_⟩
-        by_cases hd0 : d.high = 0
-        · exact Or.inl hd0
-        · right
-          rw [step_eq_if] at hd
-          by_cases hmod : c.high % 2 = 0
-          · have hout : trOut rule c.stateB (c.high % 2) = false := by
-              rw [hmod]; cases c.stateB <;> simp [h0a, h0b]
-            rw [hout] at hd
-            simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hd
-            subst hd
-            dsimp only at hd0 ⊢
-            have hge2 : 2 ≤ c.high := by omega
-            have hw := W1_in c.lower (trWrite rule c.stateB (c.high % 2)) c.high
-            have hl := hLen_div2 hge2
-            simp [hmod] at hw ⊢
-            omega
-          · have hodd : c.high % 2 = 1 := by omega
-            have hwr : trWrite rule c.stateB (c.high % 2) = false := by
-              rw [hodd]; cases c.stateB <;> simp [hw1a, hw1b]
-            by_cases hout : trOut rule c.stateB (c.high % 2) = true
-            · rw [hout] at hd
-              simp only [↓reduceIte, hwr, Bool.toNat_false] at hd
-              cases hL : c.lower with
-              | nil => rw [hL] at hd; simp [outward] at hd
-              | cons b L' =>
-                rw [hL] at hd
-                simp only [outward, Option.some.injEq] at hd
-                subst hd
-                dsimp only at hd0 ⊢
-                have hw := W1_out_write0 L' b hodd
-                have hl := hLen_out_le c.high false b
-                simp only [Bool.toNat_false] at hl
-                omega
-            · simp only [Bool.not_eq_true] at hout
-              rw [hout] at hd
-              simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hd
-              subst hd
-              dsimp only at hd0 ⊢
-              have hge2 : 2 ≤ c.high := by
-                by_contra hlt
-                have : c.high = 1 := by omega
-                simp [this] at hd0
-              have hw := W1_in c.lower (trWrite rule c.stateB (c.high % 2)) c.high
-              have hl := hLen_div2 hge2
-              omega
-  have hw := two_mul_W1_nil_le hf.2
-  have hl := hLen_le_of_lt_pow hn hf.2
-  exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-
-/-! ### Universal 1-State Machine Theorem (covers ALL 1state_A AND ALL absorbing_B including 1447!) -/
-
-lemma absState_bothOut {rule : ℕ} {st : Bool}
-    (hs0 : trStateB rule st 0 = st) (hs1 : trStateB rule st 1 = st)
-    (ho0 : trOut rule st 0 = true) (ho1 : trOut rule st 1 = true)
-    (L : List Bool) (h : ℕ) :
-    Runs rule ⟨st, L, h⟩ (L.length + 1) none := by
-  induction L generalizing h with
-  | nil =>
-    have hstep : step rule ⟨st, [], h⟩ = none := by
-      rw [step_eq_if]
-      have hm : h % 2 = 0 ∨ h % 2 = 1 := by omega
-      rcases hm with hm | hm <;> simp [hm, ho0, ho1, outward]
-    exact hstep ▸ Runs.one _
-  | cons b L' ih =>
-    have hstep : step rule ⟨st, b :: L', h⟩ =
-        some ⟨st, L', 2 * (2 * (h / 2) + (trWrite rule st (h % 2)).toNat) + b.toNat⟩ := by
-      rw [step_eq_if]
-      have hm : h % 2 = 0 ∨ h % 2 = 1 := by omega
-      rcases hm with hm | hm <;> simp [hm, ho0, ho1, hs0, hs1, outward]
-    exact Runs.more hstep (ih _)
-
-lemma absState_bothIn {rule : ℕ} {st : Bool}
-    (hs0 : trStateB rule st 0 = st) (hs1 : trStateB rule st 1 = st)
-    (ho0 : trOut rule st 0 = false) (ho1 : trOut rule st 1 = false)
-    {L : List Bool} {h k : ℕ} (hrun : Runs rule ⟨st, L, h⟩ k none) : False := by
-  refine Runs.never_halts (fun c => c.stateB = st) ?_ rfl hrun
-  intro c hc
-  rw [step_eq_if, hc]
-  have hm : c.high % 2 = 0 ∨ c.high % 2 = 1 := by omega
-  rcases hm with hm | hm <;> simp [hm, ho0, ho1, hs0, hs1]
-
-lemma absState_0in0_1out {rule : ℕ} {st : Bool}
-    (hs0 : trStateB rule st 0 = st) (hs1 : trStateB rule st 1 = st)
-    (hw0 : trWrite rule st 0 = false) (ho0 : trOut rule st 0 = false) (ho1 : trOut rule st 1 = true)
-    {L : List Bool} {h k : ℕ} (hrun : Runs rule ⟨st, L, h⟩ k none) :
-    k ≤ L.length + 1 := by
-  refine Runs.potential (fun c => c.stateB = st)
-    (fun c => c.stateB = st ∧ (c.high % 2 = 0 ∨ ∃ L', c.lower = false :: L'))
-    (fun c => c.lower.length + 1) ?_ ?_ rfl hrun
-  · intro c ⟨hst, hcond⟩
-    rw [step_eq_if, hst]
-    by_cases hm : c.high % 2 = 0
-    · simp only [hm, ho0, Bool.false_eq_true, ↓reduceIte, hs0, hw0]
-      exact ⟨_, rfl, rfl, Or.inr ⟨c.lower, rfl⟩⟩
-    · have h1 : c.high % 2 = 1 := by omega
-      rcases hcond with h0 | ⟨L', hL⟩
-      · omega
-      · simp only [h1, ho1, ↓reduceIte, hs1, hL, outward, Bool.toNat_false]
-        exact ⟨_, rfl, rfl, Or.inl (by dsimp only; omega)⟩
-  · intro c hst hnotD
-    refine ⟨fun _ => by omega, fun d hd => ?_⟩
-    have h1 : c.high % 2 = 1 := by
-      by_contra hne
-      exact hnotD ⟨hst, Or.inl (by omega)⟩
-    rw [step_eq_if, hst, h1, ho1, hs1] at hd
-    simp only [↓reduceIte] at hd
-    cases hL : c.lower with
-    | nil => rw [hL] at hd; simp [outward] at hd
-    | cons b L' =>
-      rw [hL] at hd; simp only [outward, Option.some.injEq] at hd
-      subst hd
-      refine ⟨rfl, Or.inr ?_⟩
-      dsimp only; simp
-
-lemma absState_0out_1in1 {rule : ℕ} {st : Bool}
-    (hs0 : trStateB rule st 0 = st) (hs1 : trStateB rule st 1 = st)
-    (ho0 : trOut rule st 0 = true) (hw1 : trWrite rule st 1 = true) (ho1 : trOut rule st 1 = false)
-    {L : List Bool} {h k : ℕ} (hrun : Runs rule ⟨st, L, h⟩ k none) :
-    k ≤ L.length + 1 := by
-  refine Runs.potential (fun c => c.stateB = st)
-    (fun c => c.stateB = st ∧ (c.high % 2 = 1 ∨ ∃ L', c.lower = true :: L'))
-    (fun c => c.lower.length + 1) ?_ ?_ rfl hrun
-  · intro c ⟨hst, hcond⟩
-    rw [step_eq_if, hst]
-    by_cases hm : c.high % 2 = 1
-    · simp only [hm, ho1, Bool.false_eq_true, ↓reduceIte, hs1, hw1]
-      exact ⟨_, rfl, rfl, Or.inr ⟨c.lower, rfl⟩⟩
-    · have h0 : c.high % 2 = 0 := by omega
-      rcases hcond with h1 | ⟨L', hL⟩
-      · omega
-      · simp only [h0, ho0, ↓reduceIte, hs0, hL, outward, Bool.toNat_true]
-        exact ⟨_, rfl, rfl, Or.inl (by dsimp only; omega)⟩
-  · intro c hst hnotD
-    refine ⟨fun _ => by omega, fun d hd => ?_⟩
-    have h0 : c.high % 2 = 0 := by
-      by_contra hne
-      exact hnotD ⟨hst, Or.inl (by omega)⟩
-    rw [step_eq_if, hst, h0, ho0, hs0] at hd
-    simp only [↓reduceIte] at hd
-    cases hL : c.lower with
-    | nil => rw [hL] at hd; simp [outward] at hd
-    | cons b L' =>
-      rw [hL] at hd; simp only [outward, Option.some.injEq] at hd
-      subst hd
-      refine ⟨rfl, Or.inr ?_⟩
-      dsimp only; simp
-
-lemma absState_B37 {rule : ℕ} {st : Bool}
-    (hs0 : trStateB rule st 0 = st) (hs1 : trStateB rule st 1 = st)
-    (hw0 : trWrite rule st 0 = false) (ho0 : trOut rule st 0 = true)
-    (hw1 : trWrite rule st 1 = false) (ho1 : trOut rule st 1 = false)
-    {L : List Bool} {h k : ℕ} (hrun : Runs rule ⟨st, L, h⟩ k none) :
-    k ≤ 2 * popc h + 3 * c1 L + c0 L + 1 := by
-  refine Runs.potential (fun c => c.stateB = st) (fun _ => False)
-    (fun c => 2 * popc c.high + 3 * c1 c.lower + c0 c.lower + 1)
-    (fun _ h => h.elim) ?_ rfl hrun
-  intro c hst _
-  refine ⟨fun _ => by omega, fun d hd => ?_⟩
-  rw [step_eq_if, hst] at hd
-  by_cases hmod : c.high % 2 = 0
-  · simp only [hmod, ho0, ↓reduceIte, hs0, hw0, Bool.toNat_false] at hd
-    cases hL : c.lower with
-    | nil => rw [hL] at hd; simp [outward] at hd
-    | cons b L' =>
-      rw [hL] at hd; simp only [outward, Option.some.injEq] at hd
-      subst hd
-      refine ⟨rfl, Or.inr ?_⟩
-      dsimp only
-      have hp := popc_out c.high false b
-      simp only [hmod, Bool.toNat_false] at hp
-      cases b
-      · simp only [c0, c1, List.count_cons_self, List.count_cons_of_ne (by decide : false ≠ true), Bool.toNat_false] at hp ⊢; omega
-      · simp only [c0, c1, List.count_cons_self, List.count_cons_of_ne (by decide : true ≠ false), Bool.toNat_true] at hp ⊢; omega
-  · have hodd : c.high % 2 = 1 := by omega
-    simp only [hodd, ho1, Bool.false_eq_true, ↓reduceIte, hs1, hw1, Option.some.injEq] at hd
-    subst hd
-    refine ⟨rfl, Or.inr ?_⟩
-    dsimp only
-    have hp := popc_div2 c.high
-    rw [hodd] at hp
-    simp only [c0, c1, List.count_cons, beq_self_eq_true, beq_iff_eq, Bool.false_eq_true, ↓reduceIte]
-    omega
-
-lemma hZStrict_div2_even {h : ℕ} (hpos : 0 < h) (heven : h % 2 = 0) :
-    hZStrict (h / 2) + 1 = hZStrict h := by
-  unfold hZStrict
-  have hb := bitlen_two_mul_add (h := h / 2) (b := 0) (by norm_num) (by omega)
-  have h2 : 2 * (h / 2) + 0 = h := by omega
-  rw [h2] at hb
-  have hp := popc_div2 h
-  rw [heven] at hp
-  have hle1 := popc_le_bitlen (h / 2)
-  have hle2 := popc_le_bitlen h
-  omega
-
-lemma hZStrict_out_write1 {h : ℕ} (hodd : h % 2 = 1) (b : Bool) :
-    hZStrict (2 * (2 * (h / 2) + 1) + b.toNat) = hZStrict h + (if b then 0 else 1) := by
-  unfold hZStrict
-  have hpos1 : 0 < 2 * (h / 2) + 1 := by omega
-  have hpos2 : 0 < 2 * (2 * (h / 2) + 1) + b.toNat := by omega
-  have hb2 := bitlen_two_mul_add (h := 2 * (h / 2) + 1) (b := b.toNat) (by cases b <;> decide) hpos2
-  have hb1 := bitlen_two_mul_add (h := h / 2) (b := 1) (by norm_num) hpos1
-  have hbh : bitlen h = bitlen (h / 2) + 1 := by
-    have := bitlen_two_mul_add (h := h / 2) (b := 1) (by norm_num) (by omega)
-    have h2 : 2 * (h / 2) + 1 = h := by omega
-    rwa [h2] at this
-  have hp := popc_out h true b
-  rw [hodd] at hp
-  simp only [Bool.toNat_true] at hp
-  have hle1 := popc_le_bitlen h
-  have hle2 := popc_le_bitlen (2 * (2 * (h / 2) + 1) + b.toNat)
-  cases b <;> simp at hp hb2 ⊢ <;> omega
-
-lemma absState_B62 {rule : ℕ} {st : Bool}
-    (hs0 : trStateB rule st 0 = st) (hs1 : trStateB rule st 1 = st)
-    (hw0 : trWrite rule st 0 = true) (ho0 : trOut rule st 0 = false)
-    (hw1 : trWrite rule st 1 = true) (ho1 : trOut rule st 1 = true)
-    {L : List Bool} {h k : ℕ} (hrun : Runs rule ⟨st, L, h⟩ k none) :
-    k ≤ 2 * hZStrict h + 3 * c0 L + c1 L + 1 := by
-  refine Runs.potential (fun c => c.stateB = st) (fun c => c.stateB = st ∧ c.high = 0)
-    (fun c => 2 * hZStrict c.high + 3 * c0 c.lower + c1 c.lower + 1) ?_ ?_ rfl hrun
-  · intro c ⟨hst, hz⟩
-    rw [step_eq_if, hst, hz]
-    simp [ho0, hs0]
-  · intro c hst hnotD
-    have hpos : 0 < c.high := by
-      by_contra hle; exact hnotD ⟨hst, by omega⟩
-    refine ⟨fun _ => by omega, fun d hd => ?_⟩
-    rw [step_eq_if, hst] at hd
-    by_cases hmod : c.high % 2 = 0
-    · simp only [hmod, ho0, Bool.false_eq_true, ↓reduceIte, hs0, hw0, Option.some.injEq] at hd
-      subst hd
-      refine ⟨rfl, Or.inr ?_⟩
-      dsimp only
-      have hz := hZStrict_div2_even hpos hmod
-      simp only [c0, c1, List.count_cons, beq_self_eq_true, beq_iff_eq, Bool.true_eq_false, ↓reduceIte]
-      omega
-    · have hodd : c.high % 2 = 1 := by omega
-      simp only [hodd, ho1, ↓reduceIte, hs1, hw1, Bool.toNat_true] at hd
-      cases hL : c.lower with
-      | nil => rw [hL] at hd; simp [outward] at hd
-      | cons b L' =>
-        rw [hL] at hd; simp only [outward, Option.some.injEq] at hd
-        subst hd
-        refine ⟨rfl, Or.inr ?_⟩
-        dsimp only
-        have hz := hZStrict_out_write1 hodd b
-        cases b
-        · simp only [c0, c1, List.count_cons_self, List.count_cons_of_ne (by decide : false ≠ true), Bool.toNat_false, Bool.false_eq_true, ↓reduceIte] at hz ⊢; omega
-        · simp only [c0, c1, List.count_cons_self, List.count_cons_of_ne (by decide : true ≠ false), Bool.toNat_true, ↓reduceIte] at hz ⊢; omega
-
-lemma absState_B46 {rule : ℕ} {st : Bool}
-    (hs0 : trStateB rule st 0 = st) (hs1 : trStateB rule st 1 = st)
-    (ho0 : trOut rule st 0 = false) (hw1 : trWrite rule st 1 = false) (ho1 : trOut rule st 1 = true)
-    {L : List Bool} {h k : ℕ} (hrun : Runs rule ⟨st, L, h⟩ k none) :
-    k ≤ 2 * W1 L h + hLen h := by
-  refine Runs.potential (fun c => c.stateB = st) (fun c => c.stateB = st ∧ c.high = 0)
-    (fun c => 2 * W1 c.lower c.high + hLen c.high) ?_ ?_ rfl hrun
-  · intro c ⟨hst, hz⟩
-    rw [step_eq_if, hst, hz]
-    simp [ho0, hs0]
-  · intro c hst hnotD
-    have hpos : 0 < c.high := by
-      by_contra hle; exact hnotD ⟨hst, by omega⟩
-    refine ⟨fun _ => by have := hLen_ge_one c.high; omega, fun d hd => ?_⟩
-    rw [step_eq_if, hst] at hd
-    by_cases hmod : c.high % 2 = 0
-    · simp only [hmod, ho0, Bool.false_eq_true, ↓reduceIte, hs0, Option.some.injEq] at hd
-      subst hd
-      refine ⟨rfl, Or.inr ?_⟩
-      dsimp only
-      have hge2 : 2 ≤ c.high := by omega
-      have hw := W1_in c.lower (trWrite rule st 0) c.high
-      have hl := hLen_div2 hge2
-      simp only [hmod] at hw
-      omega
-    · have hodd : c.high % 2 = 1 := by omega
-      simp only [hodd, ho1, ↓reduceIte, hs1, hw1, Bool.toNat_false] at hd
-      cases hL : c.lower with
-      | nil => rw [hL] at hd; simp [outward] at hd
-      | cons b L' =>
-        rw [hL] at hd; simp only [outward, Option.some.injEq] at hd
-        subst hd
-        refine ⟨rfl, Or.inr ?_⟩
-        dsimp only
-        have hw := W1_out_write0 L' b hodd
-        have hl := hLen_out_le c.high false b
-        simp only [Bool.toNat_false] at hl
-        omega
-
-lemma in_ones_run {rule : ℕ} {st w : Bool}
-    (hs1 : trStateB rule st 1 = st) (hw1 : trWrite rule st 1 = w) (ho1 : trOut rule st 1 = false) :
-    ∀ (m : ℕ) (L : List Bool) (q : ℕ),
-      0 < m →
-      Runs rule ⟨st, L, 2 ^ m * (2 * q) + (2 ^ m - 1)⟩ m
-        (some ⟨st, List.replicate m w ++ L, 2 * q⟩) := by
-  intro m
-  induction m with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    have hpow : 1 ≤ 2 ^ k := Nat.one_le_pow k 2 (by norm_num)
-    have h2p : 2 ^ (k + 1) = 2 * 2 ^ k := by ring
-    have h2q : 2 ^ (k + 1) * (2 * q) = 2 * (2 ^ k * (2 * q)) := by ring
-    have hodd : (2 ^ (k + 1) * (2 * q) + (2 ^ (k + 1) - 1)) % 2 = 1 := by omega
-    have hdiv : (2 ^ (k + 1) * (2 * q) + (2 ^ (k + 1) - 1)) / 2 = 2 ^ k * (2 * q) + (2 ^ k - 1) := by omega
-    have hstep : step rule ⟨st, L, 2 ^ (k + 1) * (2 * q) + (2 ^ (k + 1) - 1)⟩ =
-        some ⟨st, w :: L, 2 ^ k * (2 * q) + (2 ^ k - 1)⟩ := by
-      rw [step_eq_if]
-      simp only [hodd, ho1, Bool.false_eq_true, ↓reduceIte, hs1, hw1, hdiv]
-    cases k with
-    | zero =>
-      simp only [pow_zero, one_mul, Nat.sub_self, add_zero] at hstep ⊢
-      exact hstep ▸ Runs.one _
-    | succ k' =>
-      have hrem := ih (w :: L) q (by omega)
-      rw [replicate_append_cons] at hrem
-      exact Runs.more hstep hrem
-
-lemma b39_out_zeros {rule : ℕ} {st : Bool}
-    (hs0 : trStateB rule st 0 = st) (hw0 : trWrite rule st 0 = true) (ho0 : trOut rule st 0 = true) :
-    ∀ (r : ℕ) (L : List Bool) (q : ℕ),
-      0 < r →
-      Runs rule ⟨st, List.replicate r false ++ L, 2 * q⟩ r
-        (some ⟨st, L, 2 ^ r * (2 * q) + (2 ^ (r + 1) - 2)⟩) := by
-  intro r
-  induction r with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    have hstep : step rule ⟨st, false :: (List.replicate k false ++ L), 2 * q⟩ =
-        some ⟨st, List.replicate k false ++ L, 2 * (2 * q + 1)⟩ := by
-      rw [step_eq_if]
-      have hm : (2 * q) % 2 = 0 := by omega
-      have hd : (2 * q) / 2 = q := by omega
-      simp only [hm, ho0, ↓reduceIte, hs0, hw0, hd, Bool.toNat_true, outward, Bool.toNat_false, add_zero]
-    cases k with
-    | zero =>
-      simp only [List.replicate_zero, List.nil_append] at hstep ⊢
-      have heq : 2 * (2 * q + 1) = 2 ^ 1 * (2 * q) + (2 ^ 2 - 2) := by omega
-      rw [heq] at hstep
-      exact hstep ▸ Runs.one _
-    | succ k' =>
-      have hrem := ih L (2 * q + 1) (by omega)
-      have hpow : 1 ≤ 2 ^ (k' + 1) := Nat.one_le_pow (k' + 1) 2 (by norm_num)
-      have h1 : 2 ^ (k' + 2) = 2 * 2 ^ (k' + 1) := by ring
-      have h2 : 2 ^ (k' + 2 + 1) = 4 * 2 ^ (k' + 1) := by ring
-      have h3 : 2 ^ (k' + 1 + 1) = 2 * 2 ^ (k' + 1) := by ring
-      have heq : 2 ^ (k' + 1) * (2 * (2 * q + 1)) + (2 ^ (k' + 1 + 1) - 2) =
-          2 ^ (k' + 2) * (2 * q) + (2 ^ (k' + 2 + 1) - 2) := by
-        have hmul : 2 ^ (k' + 1) * (2 * (2 * q + 1)) = 2 ^ (k' + 2) * (2 * q) + 2 * 2 ^ (k' + 1) := by
-          rw [h1]; ring
-        omega
-      rw [heq] at hrem
-      have hrep : false :: (List.replicate (k' + 1) false ++ L) = List.replicate (k' + 2) false ++ L := rfl
-      rw [hrep] at hstep
-      exact Runs.more hstep hrem
-
-lemma exists_trailing_ones (h : ℕ) :
-    ∃ m q : ℕ, h = 2 ^ m * (2 * q) + (2 ^ m - 1) ∧ m ≤ bitlen h ∧
-      (q = 0 → bitlen h = m) ∧ (0 < q → bitlen h = m + 1 + bitlen q) := by
-  induction h using Nat.strong_induction_on with
-  | h n ih =>
-    by_cases hmod : n % 2 = 0
-    · refine ⟨0, n / 2, by omega, by omega, ?_, ?_⟩
-      · intro hq
-        have : n = 0 := by omega
-        subst this; simp [bitlen]
-      · intro hq
-        have hb := bitlen_two_mul_add (h := n / 2) (b := 0) (by norm_num) (by omega)
-        have h2 : 2 * (n / 2) + 0 = n := by omega
-        rw [h2] at hb
-        omega
-    · have hodd : n % 2 = 1 := by omega
-      have hlt : n / 2 < n := Nat.div_lt_self (by omega) (by norm_num)
-      obtain ⟨m, q, heq, hm, hq0, hqp⟩ := ih (n / 2) hlt
-      have hpow : 1 ≤ 2 ^ m := Nat.one_le_pow m 2 (by norm_num)
-      have hb : bitlen n = bitlen (n / 2) + 1 := by
-        have := bitlen_two_mul_add (h := n / 2) (b := 1) (by norm_num) (by omega)
-        have h2 : 2 * (n / 2) + 1 = n := by omega
-        rwa [h2] at this
-      have h2p : 2 ^ (m + 1) = 2 * 2 ^ m := by ring
-      have h2q : 2 ^ (m + 1) * (2 * q) = 2 * (2 ^ m * (2 * q)) := by ring
-      refine ⟨m + 1, q, by omega, by omega, ?_, ?_⟩
-      · intro h0; have := hq0 h0; omega
-      · intro hp; have := hqp hp; omega
-
-lemma list_split_first_true (L : List Bool) :
-    (L = List.replicate L.length false ∧ c1 L = 0) ∨
-    (∃ r L', L = List.replicate r false ++ (true :: L') ∧ c1 L = c1 L' + 1 ∧ L.length = r + 1 + L'.length) := by
-  induction L with
-  | nil => exact Or.inl ⟨rfl, rfl⟩
-  | cons b L ih =>
-    cases b with
-    | true =>
-      right
-      refine ⟨0, L, rfl, ?_, by simp; omega⟩
-      simp [c1, List.count_cons_self]
-    | false =>
-      rcases ih with ⟨hrep, hc⟩ | ⟨r, L', hrep, hc, hlen⟩
-      · left
-        refine ⟨?_, ?_⟩
-        · simp only [List.length_cons, List.replicate_succ]; exact congrArg (false :: ·) hrep
-        · simp only [c1, List.count_cons_of_ne (by decide : false ≠ true)] at hc ⊢; exact hc
-      · right
-        refine ⟨r + 1, L', ?_, ?_, ?_⟩
-        · rw [List.replicate_succ, List.cons_append]; exact congrArg (false :: ·) hrep
-        · simp only [c1, List.count_cons_of_ne (by decide : false ≠ true)] at hc ⊢; exact hc
-        · simp [hlen]; omega
-
-lemma bitlen_b39_next (q k : ℕ) :
-    bitlen (2 ^ k * (2 * q) + (2 ^ (k + 1) - 1)) ≤ bitlen q + k + 1 := by
-  have h2p : 2 ^ (k + 1) = 2 * 2 ^ k := by ring
-  have h1 : 2 ^ k * (2 * q) + (2 ^ (k + 1) - 1) = 2 ^ (k + 1) * q + (2 ^ (k + 1) - 1) := by
-    have : 2 ^ k * (2 * q) = 2 ^ (k + 1) * q := by rw [h2p]; ring
-    omega
-  rw [h1]
-  apply bitlen_le_of_lt_pow
-  have hq : q + 1 ≤ 2 ^ bitlen q := lt_two_pow_bitlen q
-  have hpow : 1 ≤ 2 ^ (k + 1) := Nat.one_le_pow (k + 1) 2 (by norm_num)
-  have hexp : 2 ^ (bitlen q + k + 1) = 2 ^ (k + 1) * 2 ^ bitlen q := by
-    rw [← pow_add]; ring_nf
-  rw [hexp]
-  have hmul : 2 ^ (k + 1) * q + 2 ^ (k + 1) ≤ 2 ^ (k + 1) * 2 ^ bitlen q := by
-    have : 2 ^ (k + 1) * q + 2 ^ (k + 1) = 2 ^ (k + 1) * (q + 1) := by ring
-    rw [this]; exact Nat.mul_le_mul_left _ hq
-  omega
-
-lemma absState_B39 {rule : ℕ} {st : Bool}
-    (hs0 : trStateB rule st 0 = st) (hs1 : trStateB rule st 1 = st)
-    (hw0 : trWrite rule st 0 = true) (ho0 : trOut rule st 0 = true)
-    (hw1 : trWrite rule st 1 = false) (ho1 : trOut rule st 1 = false) :
-    ∀ (c : ℕ) (L : List Bool) (h k : ℕ), c1 L = c →
-      Runs rule ⟨st, L, h⟩ k none →
-      k ≤ 2 * (c + 1) * bitlen h + (2 * c + 1) * (L.length + 1) := by
-  intro c
-  induction c with
-  | zero =>
-    intro L h k hc hrun
-    obtain ⟨m, q, heq, hm, _, _⟩ := exists_trailing_ones h
-    rcases list_split_first_true L with ⟨hrep, _⟩ | ⟨r, L', _, hc1, _⟩
-    · have hafter_in : ∃ k1, k = m + k1 ∧ Runs rule ⟨st, List.replicate (m + L.length) false, 2 * q⟩ k1 none := by
-        by_cases hm0 : m = 0
-        · subst hm0
-          simp only [pow_zero, one_mul, Nat.sub_self, add_zero, zero_add] at heq ⊢
-          rw [heq, hrep] at hrun
-          exact ⟨k, rfl, hrun⟩
-        · have hin := in_ones_run hs1 hw1 ho1 m L q (by omega)
-          rw [← heq] at hin
-          obtain ⟨k1, hk1, hr1⟩ := Runs.split hin hrun
-          rw [hrep, ← List.replicate_add] at hr1
-          exact ⟨k1, hk1, hr1⟩
-      obtain ⟨k1, hk1, hr1⟩ := hafter_in
-      have hhalt : Runs rule ⟨st, List.replicate (m + L.length) false, 2 * q⟩ (m + L.length + 1) none := by
-        by_cases hml : m + L.length = 0
-        · rw [hml, List.replicate_zero]
-          have hstep : step rule ⟨st, [], 2 * q⟩ = none := by
-            rw [step_eq_if]
-            have : (2 * q) % 2 = 0 := by omega
-            simp [this, ho0, outward]
-          exact hstep ▸ Runs.one _
-        · have hout := b39_out_zeros hs0 hw0 ho0 (m + L.length) [] q (by omega)
-          rw [List.append_nil] at hout
-          have hlast : step rule ⟨st, [], 2 ^ (m + L.length) * (2 * q) + (2 ^ (m + L.length + 1) - 2)⟩ = none := by
-            rw [step_eq_if]
-            have hpow : 1 ≤ 2 ^ (m + L.length) := Nat.one_le_pow _ 2 (by norm_num)
-            have h2 : 2 ^ (m + L.length + 1) = 2 * 2 ^ (m + L.length) := by ring
-            have h2q : 2 ^ (m + L.length) * (2 * q) = 2 * (2 ^ (m + L.length) * q) := by ring
-            have hm2 : (2 ^ (m + L.length) * (2 * q) + (2 ^ (m + L.length + 1) - 2)) % 2 = 0 := by omega
-            simp [hm2, ho0, outward]
-          exact Runs.trans' hout (hlast ▸ Runs.one _)
-      have heq1 := Runs.det_halt hr1 hhalt
-      omega
-    · omega
-  | succ c' ih =>
-    intro L h k hc hrun
-    obtain ⟨m, q, heq, hm, hq0, hqp⟩ := exists_trailing_ones h
-    rcases list_split_first_true L with ⟨_, hc0⟩ | ⟨r, L', hrep, hc1, hlen⟩
-    · omega
-    · have hafter_in : ∃ k1, k = m + k1 ∧
-          Runs rule ⟨st, List.replicate (m + r) false ++ (true :: L'), 2 * q⟩ k1 none := by
-        by_cases hm0 : m = 0
-        · subst hm0
-          simp only [pow_zero, one_mul, Nat.sub_self, add_zero, zero_add] at heq ⊢
-          rw [heq, hrep] at hrun
-          exact ⟨k, rfl, hrun⟩
-        · have hin := in_ones_run hs1 hw1 ho1 m L q (by omega)
-          rw [← heq] at hin
-          obtain ⟨k1, hk1, hr1⟩ := Runs.split hin hrun
-          rw [hrep, ← List.append_assoc, ← List.replicate_add] at hr1
-          exact ⟨k1, hk1, hr1⟩
-      obtain ⟨k1, hk1, hr1⟩ := hafter_in
-      set hnext := 2 ^ (m + r + 1) * (2 * q) + (2 ^ (m + r + 2) - 1)
-      have hto_next : Runs rule ⟨st, List.replicate (m + r) false ++ (true :: L'), 2 * q⟩ (m + r + 1)
-          (some ⟨st, L', hnext⟩) := by
-        by_cases hmr : m + r = 0
-        · rw [hmr, List.replicate_zero, List.nil_append]
-          have hstep : step rule ⟨st, true :: L', 2 * q⟩ = some ⟨st, L', hnext⟩ := by
-            rw [step_eq_if]
-            have h1 : (2 * q) % 2 = 0 := by omega
-            have h2 : (2 * q) / 2 = q := by omega
-            have h3 : 2 * (2 * q + 1) + 1 = hnext := by simp [hnext, hmr]; ring
-            simp only [h1, ho0, ↓reduceIte, hs0, hw0, h2, Bool.toNat_true, outward, h3]
-          exact hstep ▸ Runs.one _
-        · have hout := b39_out_zeros hs0 hw0 ho0 (m + r) (true :: L') q (by omega)
-          have hpop : step rule ⟨st, true :: L', 2 ^ (m + r) * (2 * q) + (2 ^ (m + r + 1) - 2)⟩ =
-              some ⟨st, L', hnext⟩ := by
-            rw [step_eq_if]
-            have hpow : 1 ≤ 2 ^ (m + r) := Nat.one_le_pow (m + r) 2 (by norm_num)
-            have h2 : 2 ^ (m + r + 1) = 2 * 2 ^ (m + r) := by ring
-            have h4 : 2 ^ (m + r + 2) = 4 * 2 ^ (m + r) := by ring
-            have h2q : 2 ^ (m + r) * (2 * q) = 2 * (2 ^ (m + r) * q) := by ring
-            have h4q : 2 ^ (m + r + 1) * (2 * q) = 4 * (2 ^ (m + r) * q) := by rw [h2]; ring
-            have hmod : (2 ^ (m + r) * (2 * q) + (2 ^ (m + r + 1) - 2)) % 2 = 0 := by omega
-            have hdiv : (2 ^ (m + r) * (2 * q) + (2 ^ (m + r + 1) - 2)) / 2 =
-                2 ^ (m + r) * q + (2 ^ (m + r) - 1) := by omega
-            have hval : 2 * (2 * (2 ^ (m + r) * q + (2 ^ (m + r) - 1)) + 1) + 1 = hnext := by
-              have hdef : hnext = 2 ^ (m + r + 1) * (2 * q) + (2 ^ (m + r + 2) - 1) := rfl
-              omega
-            simp only [hmod, ho0, ↓reduceIte, hs0, hw0, hdiv, Bool.toNat_true, outward, hval]
-          exact Runs.trans' hout (hpop ▸ Runs.one _)
-      obtain ⟨k2, hk2, hr2⟩ := Runs.split hto_next hr1
-      have hih := ih L' hnext k2 (by omega) hr2
-      have hbh_next : bitlen hnext ≤ bitlen h + r + 2 := by
-        have hbl : bitlen hnext ≤ bitlen q + (m + r + 1) + 1 := bitlen_b39_next q (m + r + 1)
-        by_cases hq : q = 0
-        · have hbm := hq0 hq
-          subst hq
-          simp only [bitlen, zero_add] at hbl
-          omega
-        · have hbm := hqp (by omega)
-          omega
-      have hcL' : c' ≤ L'.length := by
-        have := c0_add_c1 L'
-        omega
-      nlinarith
-
-lemma absState_B39_exact_ones {rule : ℕ} {st : Bool}
-    (hs0 : trStateB rule st 0 = st) (hs1 : trStateB rule st 1 = st)
-    (hw0 : trWrite rule st 0 = true) (ho0 : trOut rule st 0 = true)
-    (hw1 : trWrite rule st 1 = false) (ho1 : trOut rule st 1 = false) :
-    ∀ (k m : ℕ),
-      Runs rule ⟨st, List.replicate k true, 2 ^ m - 1⟩
-        (2 * k ^ 2 + (2 * m + 3) * k + 2 * m + 1) none := by
-  intro k
-  induction k with
-  | zero =>
-    intro m
-    simp only [List.replicate_zero, mul_zero, add_zero, sq]
-    by_cases hm : m = 0
-    · subst hm
-      have hstep : step rule ⟨st, [], 0⟩ = none := by
-        rw [step_eq_if]; simp [ho0, outward]
-      exact hstep ▸ Runs.one _
-    · have hin := in_ones_run hs1 hw1 ho1 m [] 0 (by omega)
-      simp only [mul_zero, zero_add, List.append_nil] at hin
-      have hout := b39_out_zeros hs0 hw0 ho0 m [] 0 (by omega)
-      simp only [mul_zero, zero_add, List.append_nil] at hout
-      have hlast : step rule ⟨st, [], 2 ^ (m + 1) - 2⟩ = none := by
-        rw [step_eq_if]
-        have hpow : 1 ≤ 2 ^ m := Nat.one_le_pow m 2 (by norm_num)
-        have h2 : 2 ^ (m + 1) = 2 * 2 ^ m := by ring
-        have hmod : (2 ^ (m + 1) - 2) % 2 = 0 := by omega
-        simp [hmod, ho0, outward]
-      have htot := Runs.trans' (Runs.trans' hin hout) (hlast ▸ Runs.one _)
-      convert htot using 1; omega
-  | succ k' ih =>
-    intro m
-    have hmacro : Runs rule ⟨st, List.replicate (k' + 1) true, 2 ^ m - 1⟩ (2 * m + 1)
-        (some ⟨st, List.replicate k' true, 2 ^ (m + 2) - 1⟩) := by
-      by_cases hm : m = 0
-      · subst hm
-        simp only [pow_zero, Nat.sub_self, zero_add, mul_zero, Nat.reducePow, Nat.reduceSub, List.replicate_succ]
-        have hstep : step rule ⟨st, true :: List.replicate k' true, 0⟩ =
-            some ⟨st, List.replicate k' true, 3⟩ := by
-          rw [step_eq_if]; simp [ho0, hs0, hw0, outward]
-        exact hstep ▸ Runs.one _
-      · have hin := in_ones_run hs1 hw1 ho1 m (true :: List.replicate k' true) 0 (by omega)
-        simp only [mul_zero, zero_add] at hin
-        have hout := b39_out_zeros hs0 hw0 ho0 m (true :: List.replicate k' true) 0 (by omega)
-        simp only [mul_zero, zero_add] at hout
-        have hpop : step rule ⟨st, true :: List.replicate k' true, 2 ^ (m + 1) - 2⟩ =
-            some ⟨st, List.replicate k' true, 2 ^ (m + 2) - 1⟩ := by
-          rw [step_eq_if]
-          have hpow : 1 ≤ 2 ^ m := Nat.one_le_pow m 2 (by norm_num)
-          have h2 : 2 ^ (m + 1) = 2 * 2 ^ m := by ring
-          have h4 : 2 ^ (m + 2) = 4 * 2 ^ m := by ring
-          have hmod : (2 ^ (m + 1) - 2) % 2 = 0 := by omega
-          have hdiv : (2 ^ (m + 1) - 2) / 2 = 2 ^ m - 1 := by omega
-          have hval : 2 * (2 * (2 ^ m - 1) + 1) + 1 = 2 ^ (m + 2) - 1 := by omega
-          simp only [hmod, ho0, ↓reduceIte, hs0, hw0, hdiv, Bool.toNat_true, outward, hval]
-        have htot := Runs.trans' (Runs.trans' hin hout) (hpop ▸ Runs.one _)
-        have heq : m + m + 1 = 2 * m + 1 := by omega
-        rwa [heq] at htot
-    have hrem := ih (m + 2)
-    have htot := Runs.trans' hmacro hrem
-    have heq : 2 * m + 1 + (2 * k' ^ 2 + (2 * (m + 2) + 3) * k' + 2 * (m + 2) + 1) =
-        2 * (k' + 1) ^ 2 + (2 * m + 3) * (k' + 1) + 2 * m + 1 := by ring
-    rwa [heq] at htot
-
-lemma absState_bound {rule : ℕ} {st : Bool}
-    (hs0 : trStateB rule st 0 = st) (hs1 : trStateB rule st 1 = st)
-    {L : List Bool} {h k : ℕ} (hrun : Runs rule ⟨st, L, h⟩ k none) :
-    (k ≤ 2 * (c1 L + 1) * bitlen h + (2 * c1 L + 1) * (L.length + 1)) ∨
-    (k ≤ 2 * bitlen h + 3 * L.length + 1) ∨
-    (k ≤ 2 * W1 L h + hLen h) := by
-  cases ho0 : trOut rule st 0 <;> cases ho1 : trOut rule st 1
-  · exact False.elim (absState_bothIn hs0 hs1 ho0 ho1 hrun)
-  · cases hw0 : trWrite rule st 0
-    · right; left
-      have := absState_0in0_1out hs0 hs1 hw0 ho0 ho1 hrun
-      omega
-    · cases hw1 : trWrite rule st 1
-      · right; right
-        exact absState_B46 hs0 hs1 ho0 hw1 ho1 hrun
-      · right; left
-        have := absState_B62 hs0 hs1 hw0 ho0 hw1 ho1 hrun
-        have hzs : hZStrict h ≤ bitlen h := Nat.sub_le _ _
-        have hcs := c0_add_c1 L
-        omega
-  · cases hw1 : trWrite rule st 1
-    · cases hw0 : trWrite rule st 0
-      · right; left
-        have := absState_B37 hs0 hs1 hw0 ho0 hw1 ho1 hrun
-        have hp := popc_le_bitlen h
-        have hcs := c0_add_c1 L
-        omega
-      · left
-        exact absState_B39 hs0 hs1 hw0 ho0 hw1 ho1 (c1 L) L h k rfl hrun
-    · right; left
-      have := absState_0out_1in1 hs0 hs1 ho0 hw1 ho1 hrun
-      omega
-  · right; left
-    have hdet := Runs.det_halt hrun (absState_bothOut hs0 hs1 ho0 ho1 L h)
-    omega
-
-/-! ### Class 0c: 1-State A-only (¬A0.s ∧ ¬A1.s, 512 remaining rules) -/
-
-def is1StateA (rule : ℕ) : Bool :=
-  !trStateB rule false 0 && !trStateB rule false 1
-
-lemma bound_of_is1StateA {rule n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hA : is1StateA rule = true) (hrun : Runs rule ⟨false, [], input⟩ k none) :
-    k ≤ bound n := by
-  simp only [is1StateA, Bool.and_eq_true, Bool.not_eq_true'] at hA
-  have hbl := bitlen_le_of_lt_pow hf.2
-  have hhl := hLen_le_of_lt_pow hn hf.2
-  have hw1 := two_mul_W1_nil_le hf.2
-  rcases absState_bound hA.1 hA.2 hrun with h1 | h2 | h3
-  · simp only [c1, List.count_nil, List.length_nil] at h1
-    exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-  · simp only [List.length_nil] at h2
-    exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-  · exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-
-/-! ### Class 0d: Absorbing B (B0.s ∧ B1.s, 528 remaining rules, INCLUDES 1447!) -/
-
-def isAbsB (rule : ℕ) : Bool :=
-  trStateB rule true 0 && trStateB rule true 1
-
-lemma phaseA_in_zeros {rule : ℕ} {w : Bool}
-    (hs0 : trStateB rule false 0 = false) (hw0 : trWrite rule false 0 = w) (ho0 : trOut rule false 0 = false) :
-    ∀ (z : ℕ) (L : List Bool) (q : ℕ),
-      0 < z →
-      Runs rule ⟨false, L, 2 ^ z * (2 * q + 1)⟩ z
-        (some ⟨false, List.replicate z w ++ L, 2 * q + 1⟩) := by
-  intro z
-  induction z with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    have h2 : 2 ^ (k + 1) * (2 * q + 1) = 2 * (2 ^ k * (2 * q + 1)) := by ring
-    have hmod : (2 ^ (k + 1) * (2 * q + 1)) % 2 = 0 := by omega
-    have hdiv : (2 ^ (k + 1) * (2 * q + 1)) / 2 = 2 ^ k * (2 * q + 1) := by omega
-    have hstep : step rule ⟨false, L, 2 ^ (k + 1) * (2 * q + 1)⟩ =
-        some ⟨false, w :: L, 2 ^ k * (2 * q + 1)⟩ := by
-      rw [step_eq_if]
-      simp only [hmod, ho0, Bool.false_eq_true, ↓reduceIte, hs0, hw0, hdiv]
-    cases k with
-    | zero =>
-      simp only [pow_zero, one_mul] at hstep ⊢
-      exact hstep ▸ Runs.one _
-    | succ k' =>
-      have hrem := ih (w :: L) q (by omega)
-      rw [replicate_append_cons] at hrem
-      exact Runs.more hstep hrem
-
-lemma exists_trailing_zeros {h : ℕ} (hpos : 0 < h) :
-    ∃ z q : ℕ, h = 2 ^ z * (2 * q + 1) ∧ bitlen h = z + 1 + bitlen q := by
-  induction h using Nat.strong_induction_on with
-  | h n ih =>
-    by_cases hmod : n % 2 = 1
-    · refine ⟨0, n / 2, by omega, ?_⟩
-      have hb := bitlen_two_mul_add (h := n / 2) (b := 1) (by norm_num) (by omega)
-      have h2 : 2 * (n / 2) + 1 = n := by omega
-      rw [h2] at hb; omega
-    · have hev : n % 2 = 0 := by omega
-      have hlt : n / 2 < n := Nat.div_lt_self hpos (by norm_num)
-      have hdp : 0 < n / 2 := by omega
-      obtain ⟨z, q, heq, hbl⟩ := ih (n / 2) hlt hdp
-      have hb := bitlen_two_mul_add (h := n / 2) (b := 0) (by norm_num) (by omega)
-      have h2 : 2 * (n / 2) + 0 = n := by omega
-      rw [h2] at hb
-      have h2p : 2 ^ (z + 1) * (2 * q + 1) = 2 * (2 ^ z * (2 * q + 1)) := by ring
-      refine ⟨z + 1, q, by omega, by omega⟩
-
-lemma W1_in_replicate (m : ℕ) (w : Bool) (L : List Bool) (h : ℕ) :
-    W1 (List.replicate m w ++ L) (h / 2 ^ m) ≤ W1 L h := by
-  induction m generalizing L h with
-  | zero => simp
-  | succ k ih =>
-    have h1 := W1_in L w h
-    have h2 := ih (w :: L) (h / 2)
-    have hdiv : h / 2 / 2 ^ k = h / 2 ^ (k + 1) := by
-      rw [Nat.div_div_eq_div_mul, pow_succ']
-    rw [hdiv, replicate_append_cons] at h2
-    omega
-
-lemma bitlen_out_bound (q : ℕ) (w b : Bool) :
-    bitlen (2 * (2 * q + w.toNat) + b.toNat) ≤ bitlen q + 2 := by
-  apply bitlen_le_of_lt_pow
-  have hq := lt_two_pow_bitlen q
-  have hexp : 2 ^ (bitlen q + 2) = 4 * 2 ^ bitlen q := by ring
-  have hlt4 : 2 * w.toNat + b.toNat < 4 := by cases w <;> cases b <;> decide
-  omega
-
-lemma hLen_le_of_bitlen_le {H M : ℕ} (hM : 1 ≤ M) (hbl : bitlen H ≤ M) : hLen H ≤ M := by
-  by_cases h0 : H = 0
-  · subst h0; simp [hLen]; exact hM
-  · rw [← bitlen_eq_hLen (by omega)]; exact hbl
-
-lemma absB_finish {rule n t_pre k_rem : ℕ} {L : List Bool} {H : ℕ}
-    (hn : 0 < n) (hb0 : trStateB rule true 0 = true) (hb1 : trStateB rule true 1 = true)
-    (ht : t_pre ≤ n + 1) (hL : L.length ≤ n + 1)
-    (hB39 : t_pre + 2 * (L.length + 1) * bitlen H + (2 * L.length + 1) * (L.length + 1) + 1 ≤ 2 * (n + 2) * (n + 2))
-    (hbl : bitlen H ≤ n + 1) (hhl : hLen H ≤ n + 1)
-    (hw1 : 2 * W1 L H ≤ n * (n + 1) + 4 * n + 6)
-    (hrem : Runs rule ⟨true, L, H⟩ k_rem none) :
-    t_pre + k_rem ≤ 2 * (n + 2) ^ 2 - 1 := by
-  have hc1 : c1 L ≤ L.length := by have := c0_add_c1 L; omega
-  rcases absState_bound hb0 hb1 hrem with h1 | h2 | h3
-  · have hmono : 2 * (c1 L + 1) * bitlen H + (2 * c1 L + 1) * (L.length + 1) ≤
-        2 * (L.length + 1) * bitlen H + (2 * L.length + 1) * (L.length + 1) := by nlinarith
-    exact le_quad_sub_one (by omega)
-  · exact le_quad_sub_one (by nlinarith)
-  · exact le_quad_sub_one (by nlinarith)
-
-lemma absB_case_A0A {rule n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hb0 : trStateB rule true 0 = true) (hb1 : trStateB rule true 1 = true)
-    (hsa0 : trStateB rule false 0 = false) (hsa1 : trStateB rule false 1 = true)
-    (hrun : Runs rule ⟨false, [], input⟩ k none) :
-    k ≤ 2 * (n + 2) ^ 2 - 1 := by
-  have hbl_in : bitlen input ≤ n := bitlen_le_of_lt_pow hf.2
-  have hw1_in : 2 * W1 [] input ≤ n * (n + 1) := two_mul_W1_nil_le hf.2
-  cases ho0 : trOut rule false 0
-  · by_cases hin0 : input = 0
-    · subst hin0
-      exact False.elim (Runs.never_halts (fun c => c.stateB = false ∧ c.high = 0)
-        (fun c ⟨hc, hz⟩ => by rw [step_eq_if, hc, hz]; simp [ho0, hsa0]) ⟨rfl, rfl⟩ hrun)
-    · obtain ⟨z, q, heq, hblq⟩ := exists_trailing_zeros (by omega : 0 < input)
-      have hto_odd : ∃ k1, k = z + k1 ∧
-          Runs rule ⟨false, List.replicate z (trWrite rule false 0), 2 * q + 1⟩ k1 none := by
-        by_cases hz0 : z = 0
-        · subst hz0; simp only [pow_zero, one_mul, zero_add, List.replicate_zero] at heq ⊢
-          rw [heq] at hrun; exact ⟨k, rfl, hrun⟩
-        · have hin := phaseA_in_zeros hsa0 rfl ho0 z [] q (by omega)
-          rw [List.append_nil, ← heq] at hin
-          exact Runs.split hin hrun
-      obtain ⟨k1, hk1, hr1⟩ := hto_odd
-      have hodd : (2 * q + 1) % 2 = 1 := by omega
-      have hdiv : (2 * q + 1) / 2 = q := by omega
-      have hW1_z : W1 (List.replicate z (trWrite rule false 0)) (2 * q + 1) ≤ W1 [] input := by
-        have := W1_in_replicate z (trWrite rule false 0) [] input
-        have hd : input / 2 ^ z = 2 * q + 1 := by rw [heq, Nat.mul_div_cancel_left _ (Nat.two_pow_pos z)]
-        rwa [List.append_nil, hd] at this
-      cases ho1 : trOut rule false 1
-      · have hstep : step rule ⟨false, List.replicate z (trWrite rule false 0), 2 * q + 1⟩ =
-            some ⟨true, trWrite rule false 1 :: List.replicate z (trWrite rule false 0), q⟩ := by
-          rw [step_eq_if]; simp [hodd, ho1, hsa1, hdiv]
-        obtain ⟨k2, hk2, hr2⟩ := Runs.split (hstep ▸ Runs.one _) hr1
-        have hW1_q : W1 (trWrite rule false 1 :: List.replicate z (trWrite rule false 0)) q ≤ W1 [] input := by
-          have := W1_in (List.replicate z (trWrite rule false 0)) (trWrite rule false 1) (2 * q + 1)
-          rw [hdiv] at this; omega
-        have hres := absB_finish (n := n) (t_pre := z + 1) hn hb0 hb1 (by omega) (by simp; omega)
-          (by simp; nlinarith) (by omega) (hLen_le_of_bitlen_le (by omega) (by omega)) (by omega) hr2
-        omega
-      · cases z with
-        | zero =>
-          have hstep : step rule ⟨false, [], 2 * q + 1⟩ = none := by
-            rw [step_eq_if]; simp [hodd, ho1, outward]
-          have := Runs.det_halt hr1 (hstep ▸ Runs.one _)
-          exact le_quad_sub_one (by nlinarith)
-        | succ z' =>
-          have hstep : step rule ⟨false, trWrite rule false 0 :: List.replicate z' (trWrite rule false 0), 2 * q + 1⟩ =
-              some ⟨true, List.replicate z' (trWrite rule false 0),
-                2 * (2 * q + (trWrite rule false 1).toNat) + (trWrite rule false 0).toNat⟩ := by
-            rw [step_eq_if]; simp [hodd, ho1, hsa1, hdiv, outward]
-          obtain ⟨k2, hk2, hr2⟩ := Runs.split (hstep ▸ Runs.one _) hr1
-          set H2 := 2 * (2 * q + (trWrite rule false 1).toNat) + (trWrite rule false 0).toNat
-          have hbl_H2 : bitlen H2 ≤ bitlen q + 2 := bitlen_out_bound q _ _
-          have hW1_H2 : W1 (List.replicate z' (trWrite rule false 0)) H2 ≤ W1 [] input + 2 * n + 3 := by
-            have h1 := W1_out_any (List.replicate z' (trWrite rule false 0)) (trWrite rule false 1) (trWrite rule false 0) (2 * q + 1)
-            rw [hdiv] at h1
-            simp only [List.length_replicate] at h1
-            have hrep : trWrite rule false 0 :: List.replicate z' (trWrite rule false 0) =
-                List.replicate (z' + 1) (trWrite rule false 0) := rfl
-            rw [hrep] at h1
-            change W1 _ (2 * (2 * q + (trWrite rule false 1).toNat) + (trWrite rule false 0).toNat) ≤ _
-            omega
-          have hres := absB_finish (n := n) (t_pre := z' + 2) hn hb0 hb1 (by omega) (by simp; omega)
-            (by simp; nlinarith) (by omega) (hLen_le_of_bitlen_le (by omega) (by omega)) (by omega) hr2
-          omega
-  · by_cases hev : input % 2 = 0
-    · have hstep : step rule ⟨false, [], input⟩ = none := by
-        rw [step_eq_if]; simp [hev, ho0, outward]
-      have := Runs.det_halt hrun (hstep ▸ Runs.one _)
-      exact le_quad_sub_one (by nlinarith)
-    · have hodd : input % 2 = 1 := by omega
-      cases ho1 : trOut rule false 1
-      · have hstep : step rule ⟨false, [], input⟩ = some ⟨true, [trWrite rule false 1], input / 2⟩ := by
-          rw [step_eq_if]; simp [hodd, ho1, hsa1]
-        obtain ⟨k1, hk1, hr1⟩ := Runs.split (hstep ▸ Runs.one _) hrun
-        have hbl1 : bitlen (input / 2) ≤ n - 1 := by
-          apply bitlen_le_of_lt_pow
-          have hlt := hf.2
-          have : 2 ^ n = 2 * 2 ^ (n - 1) := by
-            cases n with | zero => omega | succ m => simp [pow_succ']
-          omega
-        have hbl1' : bitlen (input / 2) + 1 ≤ n := by omega
-        have hW1_1 : W1 [trWrite rule false 1] (input / 2) ≤ W1 [] input := by
-          have := W1_in [] (trWrite rule false 1) input; omega
-        have hres := absB_finish (n := n) (t_pre := 1) hn hb0 hb1 (by omega) (by simp)
-          (by simp; nlinarith) (by omega) (hLen_le_of_bitlen_le (by omega) (by omega)) (by omega) hr1
-        omega
-      · have hstep : step rule ⟨false, [], input⟩ = none := by
-          rw [step_eq_if]; simp [hodd, ho1, outward]
-        have := Runs.det_halt hrun (hstep ▸ Runs.one _)
-        exact le_quad_sub_one (by nlinarith)
-
-lemma absB_case_A1A {rule n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hb0 : trStateB rule true 0 = true) (hb1 : trStateB rule true 1 = true)
-    (hsa0 : trStateB rule false 0 = true) (hsa1 : trStateB rule false 1 = false)
-    (hrun : Runs rule ⟨false, [], input⟩ k none) :
-    k ≤ 2 * (n + 2) ^ 2 - 1 := by
-  have hbl_in : bitlen input ≤ n := bitlen_le_of_lt_pow hf.2
-  have hw1_in : 2 * W1 [] input ≤ n * (n + 1) := two_mul_W1_nil_le hf.2
-  cases ho1 : trOut rule false 1
-  · obtain ⟨m, q, heq, hm, hq0, hqp⟩ := exists_trailing_ones input
-    have hto_even : ∃ k1, k = m + k1 ∧
-        Runs rule ⟨false, List.replicate m (trWrite rule false 1), 2 * q⟩ k1 none := by
-      by_cases hm0 : m = 0
-      · subst hm0; simp only [pow_zero, one_mul, Nat.sub_self, add_zero, zero_add, List.replicate_zero] at heq ⊢
-        rw [heq] at hrun; exact ⟨k, rfl, hrun⟩
-      · have hin := in_ones_run hsa1 rfl ho1 m [] q (by omega)
-        rw [List.append_nil, ← heq] at hin
-        exact Runs.split hin hrun
-    obtain ⟨k1, hk1, hr1⟩ := hto_even
-    have hev : (2 * q) % 2 = 0 := by omega
-    have hdiv : (2 * q) / 2 = q := by omega
-    have hW1_m : W1 (List.replicate m (trWrite rule false 1)) (2 * q) ≤ W1 [] input := by
-      have := W1_in_replicate m (trWrite rule false 1) [] input
-      have hd : input / 2 ^ m = 2 * q := by
-        rw [heq]
-        have hpow : 1 ≤ 2 ^ m := Nat.one_le_pow m 2 (by norm_num)
-        have hlt : 2 ^ m - 1 < 2 ^ m := by omega
-        rw [Nat.mul_add_div (by omega : 0 < 2 ^ m), Nat.div_eq_of_lt hlt, add_zero]
-      rwa [List.append_nil, hd] at this
-    cases ho0 : trOut rule false 0
-    · have hstep : step rule ⟨false, List.replicate m (trWrite rule false 1), 2 * q⟩ =
-          some ⟨true, trWrite rule false 0 :: List.replicate m (trWrite rule false 1), q⟩ := by
-        rw [step_eq_if]; simp [hev, ho0, hsa0, hdiv]
-      obtain ⟨k2, hk2, hr2⟩ := Runs.split (hstep ▸ Runs.one _) hr1
-      have hW1_q : W1 (trWrite rule false 0 :: List.replicate m (trWrite rule false 1)) q ≤ W1 [] input := by
-        have := W1_in (List.replicate m (trWrite rule false 1)) (trWrite rule false 0) (2 * q)
-        rw [hdiv] at this; omega
-      have hB39_bnd : (m + 1) + 2 * (m + 1 + 1) * bitlen q + (2 * (m + 1) + 1) * (m + 1 + 1) + 1 ≤
-          2 * (n + 2) * (n + 2) := by
-        by_cases hq : q = 0
-        · subst hq; simp only [bitlen, mul_zero, add_zero]; nlinarith
-        · have hbm := hqp (by omega)
-          have hq_bl : 1 ≤ bitlen q := by
-            cases q with | zero => omega | succ q' => simp [bitlen]
-          nlinarith
-      have hbl_q : bitlen q ≤ n := by
-        by_cases hq : q = 0
-        · subst hq; simp [bitlen]
-        · have := hqp (by omega); omega
-      have hres := absB_finish (n := n) (t_pre := m + 1) hn hb0 hb1 (by omega) (by simp; omega)
-        (by simp; exact hB39_bnd) (by omega) (hLen_le_of_bitlen_le (by omega) (by omega)) (by omega) hr2
-      omega
-    · cases m with
-      | zero =>
-        have hstep : step rule ⟨false, [], 2 * q⟩ = none := by
-          rw [step_eq_if]; simp [hev, ho0, outward]
-        have := Runs.det_halt hr1 (hstep ▸ Runs.one _)
-        exact le_quad_sub_one (by nlinarith)
-      | succ m' =>
-        have hstep : step rule ⟨false, trWrite rule false 1 :: List.replicate m' (trWrite rule false 1), 2 * q⟩ =
-            some ⟨true, List.replicate m' (trWrite rule false 1),
-              2 * (2 * q + (trWrite rule false 0).toNat) + (trWrite rule false 1).toNat⟩ := by
-          rw [step_eq_if]; simp [hev, ho0, hsa0, hdiv, outward]
-        obtain ⟨k2, hk2, hr2⟩ := Runs.split (hstep ▸ Runs.one _) hr1
-        set H2 := 2 * (2 * q + (trWrite rule false 0).toNat) + (trWrite rule false 1).toNat
-        have hbl_H2 : bitlen H2 ≤ bitlen q + 2 := bitlen_out_bound q _ _
-        have hB39_bnd : (m' + 2) + 2 * (m' + 1) * bitlen H2 + (2 * m' + 1) * (m' + 1) + 1 ≤
-            2 * (n + 2) * (n + 2) := by
-          by_cases hq : q = 0
-          · subst hq; simp only [bitlen, zero_add] at hbl_H2; nlinarith
-          · have hbm := hqp (by omega); nlinarith
-        have hbl_H2_n : bitlen H2 ≤ n + 1 := by
-          by_cases hq : q = 0
-          · subst hq; simp only [bitlen, zero_add] at hbl_H2; omega
-          · have hbm := hqp (by omega); omega
-        have hW1_H2 : W1 (List.replicate m' (trWrite rule false 1)) H2 ≤ W1 [] input + 2 * n + 3 := by
-          have h1 := W1_out_any (List.replicate m' (trWrite rule false 1)) (trWrite rule false 0) (trWrite rule false 1) (2 * q)
-          rw [hdiv] at h1
-          simp only [List.length_replicate] at h1
-          have hrep : trWrite rule false 1 :: List.replicate m' (trWrite rule false 1) =
-              List.replicate (m' + 1) (trWrite rule false 1) := rfl
-          rw [hrep] at h1
-          change W1 _ (2 * (2 * q + (trWrite rule false 0).toNat) + (trWrite rule false 1).toNat) ≤ _
-          omega
-        have hres := absB_finish (n := n) (t_pre := m' + 2) hn hb0 hb1 (by omega) (by simp; omega)
-          (by simp; exact hB39_bnd) hbl_H2_n (hLen_le_of_bitlen_le (by omega) hbl_H2_n) (by omega) hr2
-        omega
-  · by_cases hodd : input % 2 = 1
-    · have hstep : step rule ⟨false, [], input⟩ = none := by
-        rw [step_eq_if]; simp [hodd, ho1, outward]
-      have := Runs.det_halt hrun (hstep ▸ Runs.one _)
-      exact le_quad_sub_one (by nlinarith)
-    · have hev : input % 2 = 0 := by omega
-      cases ho0 : trOut rule false 0
-      · have hstep : step rule ⟨false, [], input⟩ = some ⟨true, [trWrite rule false 0], input / 2⟩ := by
-          rw [step_eq_if]; simp [hev, ho0, hsa0]
-        obtain ⟨k1, hk1, hr1⟩ := Runs.split (hstep ▸ Runs.one _) hrun
-        have hbl1 : bitlen (input / 2) ≤ n - 1 := by
-          apply bitlen_le_of_lt_pow
-          have hlt := hf.2
-          have : 2 ^ n = 2 * 2 ^ (n - 1) := by
-            cases n with | zero => omega | succ m => simp [pow_succ']
-          omega
-        have hbl1' : bitlen (input / 2) + 1 ≤ n := by omega
-        have hW1_1 : W1 [trWrite rule false 0] (input / 2) ≤ W1 [] input := by
-          have := W1_in [] (trWrite rule false 0) input; omega
-        have hres := absB_finish (n := n) (t_pre := 1) hn hb0 hb1 (by omega) (by simp)
-          (by simp; nlinarith) (by omega) (hLen_le_of_bitlen_le (by omega) (by omega)) (by omega) hr1
-        omega
-      · have hstep : step rule ⟨false, [], input⟩ = none := by
-          rw [step_eq_if]; simp [hev, ho0, outward]
-        have := Runs.det_halt hrun (hstep ▸ Runs.one _)
-        exact le_quad_sub_one (by nlinarith)
-
-lemma bound_of_isAbsB {rule n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hB : isAbsB rule = true) (hrun : Runs rule ⟨false, [], input⟩ k none) :
-    k ≤ 2 * (n + 2) ^ 2 - 1 := by
-  simp only [isAbsB, Bool.and_eq_true] at hB
-  obtain ⟨hb0, hb1⟩ := hB
-  cases hsa0 : trStateB rule false 0 <;> cases hsa1 : trStateB rule false 1
-  · have hbl_in : bitlen input ≤ n := bitlen_le_of_lt_pow hf.2
-    have hhl_in : hLen input ≤ n := hLen_le_of_lt_pow hn hf.2
-    have hw1_in : 2 * W1 [] input ≤ n * (n + 1) := two_mul_W1_nil_le hf.2
-    rcases absState_bound hsa0 hsa1 hrun with h1 | h2 | h3
-    · simp only [c1, List.count_nil, List.length_nil] at h1; exact le_quad_sub_one (by nlinarith)
-    · simp only [List.length_nil] at h2; exact le_quad_sub_one (by nlinarith)
-    · exact le_quad_sub_one (by nlinarith)
-  · exact absB_case_A0A hn hf hb0 hb1 hsa0 hsa1 hrun
-  · exact absB_case_A1A hn hf hb0 hb1 hsa0 hsa1 hrun
-  · have hw1_in : 2 * W1 [] input ≤ n * (n + 1) := two_mul_W1_nil_le hf.2
-    cases hout : trOut rule false (input % 2)
-    · have hst : trStateB rule false (input % 2) = true := by
-        have hm : input % 2 = 0 ∨ input % 2 = 1 := by omega
-        rcases hm with hm | hm <;> simp [hm, hsa0, hsa1]
-      have hstep : step rule ⟨false, [], input⟩ = some ⟨true, [trWrite rule false (input % 2)], input / 2⟩ := by
-        rw [step_eq_if]; simp [hout, hst]
-      obtain ⟨k1, hk1, hr1⟩ := Runs.split (hstep ▸ Runs.one _) hrun
-      have hbl1 : bitlen (input / 2) ≤ n - 1 := by
-        apply bitlen_le_of_lt_pow
-        have hlt := hf.2
-        have : 2 ^ n = 2 * 2 ^ (n - 1) := by
-          cases n with | zero => omega | succ m => simp [pow_succ']
-        omega
-      have hbl1' : bitlen (input / 2) + 1 ≤ n := by omega
-      have hW1_1 : W1 [trWrite rule false (input % 2)] (input / 2) ≤ W1 [] input := by
-        have := W1_in [] (trWrite rule false (input % 2)) input; omega
-      have hres := absB_finish (n := n) (t_pre := 1) hn hb0 hb1 (by omega) (by simp)
-        (by simp; nlinarith) (by omega) (hLen_le_of_bitlen_le (by omega) (by omega)) (by omega) hr1
-      omega
-    · have hstep : step rule ⟨false, [], input⟩ = none := by
-        rw [step_eq_if]; simp [hout, outward]
-      have := Runs.det_halt hrun (hstep ▸ Runs.one _)
-      exact le_quad_sub_one (by nlinarith)
-
-/-! ### Exact `allOnesWorst 1447 n (2*(n+2)^2 - 1)`! -/
-
-lemma allOnesWorst_1447 {n : ℕ} (hn : 0 < n) :
-    allOnesWorst 1447 n (2 * (n + 2) ^ 2 - 1) := by
-  constructor
-  · have hin := in_ones_run (rule := 1447) (st := false) (w := true)
-      (by decide) (by decide) (by decide) n [] 0 hn
-    simp only [mul_zero, zero_add, List.append_nil] at hin
-    have hsw : step 1447 ⟨false, List.replicate n true, 0⟩ =
-        some ⟨true, List.replicate (n + 1) true, 0⟩ := by
-      rw [step_eq_if]
-      have h1 : trOut 1447 false 0 = false := by decide
-      have h2 : trStateB 1447 false 0 = true := by decide
-      have h3 : trWrite 1447 false 0 = true := by decide
-      simp [h1, h2, h3, List.replicate_succ]
-    have hB := absState_B39_exact_ones (rule := 1447) (st := true)
-      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (n + 1) 0
-    simp only [pow_zero, Nat.sub_self, mul_zero, zero_add] at hB
-    have htot := Runs.trans' (Runs.trans' hin (hsw ▸ Runs.one _)) hB
-    convert htot using 1
-    have hadd : n + 1 + (2 * (n + 1) ^ 2 + 3 * (n + 1) + 0 + 1) + 1 = 2 * (n + 2) ^ 2 := by ring
-    omega
-  · intro input hf k hrun
-    exact bound_of_isAbsB hn hf (by decide) hrun
-
-def isSymbolic (rule : ℕ) : Bool :=
-  is1Step rule || isNoOut rule || is1StateA rule || isAbsB rule || isMechA rule
-
-lemma bound_of_isSymbolic {rule n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hs : isSymbolic rule = true) (hrun : Runs rule ⟨false, [], input⟩ k none) :
-    k ≤ bound n := by
-  simp only [isSymbolic, Bool.or_eq_true] at hs
-  rcases hs with (((h1 | h2) | h3) | h4) | h5
-  · exact bound_of_is1Step h1 hrun
-  · exact False.elim (never_of_isNoOut h2 hrun)
-  · exact bound_of_is1StateA hn hf h3 hrun
-  · exact le_bound_of_quad (bound_of_isAbsB hn hf h4 hrun)
-  · exact bound_of_isMechA hn hf h5 hrun
-
-/-! ## Section 3: The 8 Exponential Binary Counters (378, 1351, 2289, 1953, 3626, 3717, 924, 2142) -/
-
-lemma step_concrete_in {rule : ℕ} {sb nsb w : Bool} {rd : ℕ} {L : List Bool} {h : ℕ}
-    (hm : h % 2 = rd) (ho : trOut rule sb rd = false)
-    (hs : trStateB rule sb rd = nsb) (hw : trWrite rule sb rd = w) :
-    step rule ⟨sb, L, h⟩ = some ⟨nsb, w :: L, h / 2⟩ := by
-  rw [step_eq_if]; simp [hm, ho, hs, hw]
-
-lemma step_concrete_out_cons {rule : ℕ} {sb nsb w b : Bool} {rd : ℕ} {L : List Bool} {h : ℕ}
-    (hm : h % 2 = rd) (ho : trOut rule sb rd = true)
-    (hs : trStateB rule sb rd = nsb) (hw : trWrite rule sb rd = w) :
-    step rule ⟨sb, b :: L, h⟩ = some ⟨nsb, L, 2 * (2 * (h / 2) + w.toNat) + b.toNat⟩ := by
-  rw [step_eq_if]; simp [hm, ho, hs, hw, outward]
-
-lemma step_concrete_out_nil {rule : ℕ} {sb : Bool} {rd : ℕ} {h : ℕ}
-    (hm : h % 2 = rd) (ho : trOut rule sb rd = true) :
-    step rule ⟨sb, [], h⟩ = none := by
-  rw [step_eq_if]; simp [hm, ho, outward]
-
-lemma step_in_eq {rule : ℕ} {sb nsb w : Bool} {rd : ℕ} {L : List Bool} {h h' : ℕ}
-    (hm : h % 2 = rd) (hd : h / 2 = h')
-    (ho : trOut rule sb rd = false) (hs : trStateB rule sb rd = nsb) (hw : trWrite rule sb rd = w) :
-    step rule ⟨sb, L, h⟩ = some ⟨nsb, w :: L, h'⟩ := by
-  rw [step_eq_if]; simp [hm, hd, ho, hs, hw]
-
-lemma step_out_cons_eq {rule : ℕ} {sb nsb w b : Bool} {rd : ℕ} {L : List Bool} {h h' : ℕ}
-    (hm : h % 2 = rd) (hh : 2 * (2 * (h / 2) + w.toNat) + b.toNat = h')
-    (ho : trOut rule sb rd = true) (hs : trStateB rule sb rd = nsb) (hw : trWrite rule sb rd = w) :
-    step rule ⟨sb, b :: L, h⟩ = some ⟨nsb, L, h'⟩ := by
-  rw [step_eq_if]; simp [hm, ho, hs, hw, outward, hh]
-
-/-! ### Rule 378: A0=(B,0,O) A1=(A,0,I) B0=(A,1,I) B1=(B,1,O) -/
-
-lemma run_378_aux : ∀ (m : ℕ) (L : List Bool) (q : ℕ), 0 < m →
-    Runs 378 ⟨false, L, 2 ^ m * (2 * q) + (2 ^ m - 1)⟩ (2 ^ (m + 2) - 4)
-      (some ⟨true, L, 2 ^ m * (2 * q) + (2 ^ m - 1)⟩) := by
-  intro m
-  induction m with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    cases k with
-    | zero =>
-      simp only [pow_one, Nat.reduceSub, Nat.reduceAdd]
-      have h1 : step 378 ⟨false, L, 2 * (2 * q) + 1⟩ = some ⟨false, false :: L, 2 * q⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have h2 : step 378 ⟨false, false :: L, 2 * q⟩ = some ⟨true, L, 4 * q⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      have h3 : step 378 ⟨true, L, 4 * q⟩ = some ⟨false, true :: L, 2 * q⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have h4 : step 378 ⟨false, true :: L, 2 * q⟩ = some ⟨true, L, 2 * (2 * q) + 1⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      exact Runs.more h1 (Runs.more h2 (Runs.more h3 (h4 ▸ Runs.one _)))
-    | succ k' =>
-      set m := k' + 1
-      set Hm := 2 ^ m * (2 * q) + (2 ^ m - 1)
-      have hpow : 2 ≤ 2 ^ m := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 1 ≤ m by omega); omega
-      have h2m : 2 ^ (m + 1) = 2 * 2 ^ m := by ring
-      have h2q : 2 ^ (m + 1) * (2 * q) = 2 * (2 ^ m * (2 * q)) := by ring
-      have hH : 2 ^ (m + 1) * (2 * q) + (2 ^ (m + 1) - 1) = 2 * Hm + 1 := by omega
-      have hHm_odd : Hm % 2 = 1 := by
-        have : 2 ^ m * (2 * q) = 2 * (2 ^ m * q) := by ring
-        have : 2 ^ m = 2 * 2 ^ k' := by ring
-        omega
-      rw [hH]
-      have s1 : step 378 ⟨false, L, 2 * Hm + 1⟩ = some ⟨false, false :: L, Hm⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have r1 := ih (false :: L) q (by omega)
-      have s2 : step 378 ⟨true, false :: L, Hm⟩ = some ⟨true, L, 2 * Hm⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := true) hHm_odd (by simp; try omega) (by decide) (by decide) (by decide)
-      have s3 : step 378 ⟨true, L, 2 * Hm⟩ = some ⟨false, true :: L, Hm⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have r2 := ih (true :: L) q (by omega)
-      have s4 : step 378 ⟨true, true :: L, Hm⟩ = some ⟨true, L, 2 * Hm + 1⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := true) hHm_odd (by simp; try omega) (by decide) (by decide) (by decide)
-      have htot := Runs.trans' (Runs.more s1 r1)
-        (Runs.trans' (Runs.more s2 (Runs.more s3 r2)) (s4 ▸ Runs.one _))
-      have h4 : 4 ≤ 2 ^ (m + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ m + 2 by omega); omega
-      have heq : 2 ^ (m + 2) - 4 + 1 + (2 ^ (m + 2) - 4 + 1 + 1 + 1) = 2 ^ (m + 1 + 2) - 4 := by
-        have : 2 ^ (m + 1 + 2) = 2 * 2 ^ (m + 2) := by ring
-        omega
-      rwa [heq] at htot
-
-lemma allOnesWorst_378 {n : ℕ} (hn : 0 < n) :
-    allOnesWorst 378 n (2 ^ (n + 2) - 3) := by
-  constructor
-  · have haux := run_378_aux n [] 0 hn
-    simp only [mul_zero, zero_add] at haux
-    have hpow : 2 ≤ 2 ^ n := by
-      have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) hn; omega
-    have hodd : (2 ^ n - 1) % 2 = 1 := by
-      cases n with | zero => omega | succ m =>
-        have : 2 ^ (m + 1) = 2 * 2 ^ m := by ring
-        have : 1 ≤ 2 ^ m := Nat.one_le_pow m 2 (by norm_num)
-        omega
-    have hlast : step 378 ⟨true, [], 2 ^ n - 1⟩ = none := step_concrete_out_nil hodd (by decide)
-    have htot := Runs.trans' haux (hlast ▸ Runs.one _)
-    have h4 : 4 ≤ 2 ^ (n + 2) := by
-      have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ n + 2 by omega); omega
-    have heq : 2 ^ (n + 2) - 4 + 1 = 2 ^ (n + 2) - 3 := by omega
-    rwa [heq] at htot
-  · intro input hf k hrun
-    obtain ⟨m, q, heq, hm, _, _⟩ := exists_trailing_ones input
-    have hbl := bitlen_le_of_lt_pow hf.2
-    have hmn : m ≤ n := hm.trans hbl
-    have hpow_le : 2 ^ (m + 2) ≤ 2 ^ (n + 2) := Nat.pow_le_pow_right (by norm_num) (by omega)
-    cases m with
-    | zero =>
-      simp only [pow_zero, one_mul, Nat.sub_self, add_zero] at heq
-      rw [heq] at hrun
-      have hlast : step 378 ⟨false, [], 2 * q⟩ = none := step_concrete_out_nil (rd := 0) (by omega) (by decide)
-      have := Runs.det_halt hrun (hlast ▸ Runs.one _)
-      omega
-    | succ m' =>
-      have haux := run_378_aux (m' + 1) [] q (by omega)
-      rw [← heq] at haux
-      have hodd : input % 2 = 1 := by
-        rw [heq]
-        have : 2 ^ (m' + 1) = 2 * 2 ^ m' := by ring
-        have : 2 ^ (m' + 1) * (2 * q) = 2 * (2 ^ (m' + 1) * q) := by ring
-        have : 1 ≤ 2 ^ m' := Nat.one_le_pow m' 2 (by norm_num)
-        omega
-      have hlast : step 378 ⟨true, [], input⟩ = none := step_concrete_out_nil hodd (by decide)
-      have htot := Runs.trans' haux (hlast ▸ Runs.one _)
-      have hdet := Runs.det_halt hrun htot
-      have h4 : 4 ≤ 2 ^ (m' + 1 + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ m' + 1 + 2 by omega); omega
-      omega
-
-/-! ### Rule 1351: A0=(B,0,O) A1=(A,1,I) B0=(B,1,O) B1=(A,0,I) -/
-
-lemma run_1351_aux : ∀ (m : ℕ) (L : List Bool) (q : ℕ), 0 < m →
-    Runs 1351 ⟨false, L, 2 ^ m * (2 * q) + (2 ^ m - 1)⟩ (2 ^ (m + 2) - 4)
-      (some ⟨true, L, 2 ^ m * (2 * q) + (2 ^ m - 2)⟩) := by
-  intro m
-  induction m with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    cases k with
-    | zero =>
-      simp only [pow_one, Nat.reduceSub, Nat.reduceAdd, add_zero]
-      have h1 : step 1351 ⟨false, L, 2 * (2 * q) + 1⟩ = some ⟨false, true :: L, 2 * q⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have h2 : step 1351 ⟨false, true :: L, 2 * q⟩ = some ⟨true, L, 4 * q + 1⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      have h3 : step 1351 ⟨true, L, 4 * q + 1⟩ = some ⟨false, false :: L, 2 * q⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have h4 : step 1351 ⟨false, false :: L, 2 * q⟩ = some ⟨true, L, 2 * (2 * q)⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      exact Runs.more h1 (Runs.more h2 (Runs.more h3 (h4 ▸ Runs.one _)))
-    | succ k' =>
-      set m := k' + 1
-      set Hm := 2 ^ m * (2 * q) + (2 ^ m - 1)
-      have hpow : 2 ≤ 2 ^ m := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 1 ≤ m by omega); omega
-      have h2m : 2 ^ (m + 1) = 2 * 2 ^ m := by ring
-      have h2q : 2 ^ (m + 1) * (2 * q) = 2 * (2 ^ m * (2 * q)) := by ring
-      have hH : 2 ^ (m + 1) * (2 * q) + (2 ^ (m + 1) - 1) = 2 * Hm + 1 := by omega
-      have hHev : 2 ^ (m + 1) * (2 * q) + (2 ^ (m + 1) - 2) = 2 * Hm := by omega
-      have hHm1 : 2 ^ m * (2 * q) + (2 ^ m - 2) = Hm - 1 := by omega
-      have hHm_odd : Hm % 2 = 1 := by
-        have : 2 ^ m * (2 * q) = 2 * (2 ^ m * q) := by ring
-        have : 2 ^ m = 2 * 2 ^ k' := by ring
-        omega
-      rw [hH, hHev]
-      have s1 : step 1351 ⟨false, L, 2 * Hm + 1⟩ = some ⟨false, true :: L, Hm⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have r1 := ih (true :: L) q (by omega)
-      rw [hHm1] at r1
-      have s2 : step 1351 ⟨true, true :: L, Hm - 1⟩ = some ⟨true, L, 2 * Hm + 1⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      have s3 : step 1351 ⟨true, L, 2 * Hm + 1⟩ = some ⟨false, false :: L, Hm⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have r2 := ih (false :: L) q (by omega)
-      rw [hHm1] at r2
-      have s4 : step 1351 ⟨true, false :: L, Hm - 1⟩ = some ⟨true, L, 2 * Hm⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      have htot := Runs.trans' (Runs.more s1 r1)
-        (Runs.trans' (Runs.more s2 (Runs.more s3 r2)) (s4 ▸ Runs.one _))
-      have h4 : 4 ≤ 2 ^ (m + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ m + 2 by omega); omega
-      have heq : 2 ^ (m + 2) - 4 + 1 + (2 ^ (m + 2) - 4 + 1 + 1 + 1) = 2 ^ (m + 1 + 2) - 4 := by
-        have : 2 ^ (m + 1 + 2) = 2 * 2 ^ (m + 2) := by ring
-        omega
-      rwa [heq] at htot
-
-lemma allOnesWorst_1351 {n : ℕ} (hn : 0 < n) :
-    allOnesWorst 1351 n (2 ^ (n + 2) - 3) := by
-  constructor
-  · have haux := run_1351_aux n [] 0 hn
-    simp only [mul_zero, zero_add] at haux
-    have hev : (2 ^ n - 2) % 2 = 0 := by
-      cases n with | zero => omega | succ m =>
-        have : 2 ^ (m + 1) = 2 * 2 ^ m := by ring
-        have : 1 ≤ 2 ^ m := Nat.one_le_pow m 2 (by norm_num)
-        omega
-    have hlast : step 1351 ⟨true, [], 2 ^ n - 2⟩ = none := step_concrete_out_nil hev (by decide)
-    have htot := Runs.trans' haux (hlast ▸ Runs.one _)
-    have h4 : 4 ≤ 2 ^ (n + 2) := by
-      have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ n + 2 by omega); omega
-    have heq : 2 ^ (n + 2) - 4 + 1 = 2 ^ (n + 2) - 3 := by omega
-    rwa [heq] at htot
-  · intro input hf k hrun
-    obtain ⟨m, q, heq, hm, _, _⟩ := exists_trailing_ones input
-    have hbl := bitlen_le_of_lt_pow hf.2
-    have hmn : m ≤ n := hm.trans hbl
-    have hpow_le : 2 ^ (m + 2) ≤ 2 ^ (n + 2) := Nat.pow_le_pow_right (by norm_num) (by omega)
-    cases m with
-    | zero =>
-      simp only [pow_zero, one_mul, Nat.sub_self, add_zero] at heq
-      rw [heq] at hrun
-      have hlast : step 1351 ⟨false, [], 2 * q⟩ = none := step_concrete_out_nil (rd := 0) (by omega) (by decide)
-      have := Runs.det_halt hrun (hlast ▸ Runs.one _)
-      omega
-    | succ m' =>
-      have haux := run_1351_aux (m' + 1) [] q (by omega)
-      rw [← heq] at haux
-      have hev : (2 ^ (m' + 1) * (2 * q) + (2 ^ (m' + 1) - 2)) % 2 = 0 := by
-        have : 2 ^ (m' + 1) = 2 * 2 ^ m' := by ring
-        have : 2 ^ (m' + 1) * (2 * q) = 2 * (2 ^ (m' + 1) * q) := by ring
-        have : 1 ≤ 2 ^ m' := Nat.one_le_pow m' 2 (by norm_num)
-        omega
-      have hlast : step 1351 ⟨true, [], 2 ^ (m' + 1) * (2 * q) + (2 ^ (m' + 1) - 2)⟩ = none :=
-        step_concrete_out_nil hev (by decide)
-      have htot := Runs.trans' haux (hlast ▸ Runs.one _)
-      have hdet := Runs.det_halt hrun htot
-      have h4 : 4 ≤ 2 ^ (m' + 1 + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ m' + 1 + 2 by omega); omega
-      omega
-
-/-! ### Rule 2289: A0=(A,1,O) A1=(B,0,I) B0=(A,0,O) B1=(B,1,I) -/
-
-lemma run_2289_aux : ∀ (m : ℕ) (L : List Bool) (q : ℕ), 0 < m →
-    Runs 2289 ⟨false, L, 2 ^ m * (2 * q) + (2 ^ m - 1)⟩ (2 ^ (m + 1) - 2)
-      (some ⟨false, L, 2 ^ m * (2 * q) + (2 ^ m - 2)⟩) ∧
-    Runs 2289 ⟨true, L, 2 ^ m * (2 * q) + (2 ^ m - 1)⟩ (2 ^ (m + 1) - 2)
-      (some ⟨false, L, 2 ^ m * (2 * q) + (2 ^ m - 1)⟩) := by
-  intro m
-  induction m with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    cases k with
-    | zero =>
-      simp only [pow_one, Nat.reduceSub, Nat.reduceAdd, add_zero]
-      constructor
-      · have h1 : step 2289 ⟨false, L, 2 * (2 * q) + 1⟩ = some ⟨true, false :: L, 2 * q⟩ := by
-          exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-        have h2 : step 2289 ⟨true, false :: L, 2 * q⟩ = some ⟨false, L, 2 * (2 * q)⟩ := by
-          exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        exact Runs.more h1 (h2 ▸ Runs.one _)
-      · have h1 : step 2289 ⟨true, L, 2 * (2 * q) + 1⟩ = some ⟨true, true :: L, 2 * q⟩ := by
-          exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-        have h2 : step 2289 ⟨true, true :: L, 2 * q⟩ = some ⟨false, L, 2 * (2 * q) + 1⟩ := by
-          exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        exact Runs.more h1 (h2 ▸ Runs.one _)
-    | succ k' =>
-      set m := k' + 1
-      set Hm := 2 ^ m * (2 * q) + (2 ^ m - 1)
-      have hpow : 2 ≤ 2 ^ m := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 1 ≤ m by omega); omega
-      have h2m : 2 ^ (m + 1) = 2 * 2 ^ m := by ring
-      have h2q : 2 ^ (m + 1) * (2 * q) = 2 * (2 ^ m * (2 * q)) := by ring
-      have hH : 2 ^ (m + 1) * (2 * q) + (2 ^ (m + 1) - 1) = 2 * Hm + 1 := by omega
-      have hHev : 2 ^ (m + 1) * (2 * q) + (2 ^ (m + 1) - 2) = 2 * Hm := by omega
-      have hHm1 : 2 ^ m * (2 * q) + (2 ^ m - 2) = Hm - 1 := by omega
-      have hHm_odd : Hm % 2 = 1 := by
-        have : 2 ^ m * (2 * q) = 2 * (2 ^ m * q) := by ring
-        have : 2 ^ m = 2 * 2 ^ k' := by ring
-        omega
-      have h2ge : 2 ≤ 2 ^ (m + 1) := by omega
-      have heq_t : 2 ^ (m + 1) - 2 + 1 + (2 ^ (m + 1) - 2 + 1) = 2 ^ (m + 1 + 1) - 2 := by
-        have : 2 ^ (m + 1 + 1) = 2 * 2 ^ (m + 1) := by ring
-        omega
-      rw [hH, hHev]
-      constructor
-      · have s1 : step 2289 ⟨false, L, 2 * Hm + 1⟩ = some ⟨true, false :: L, Hm⟩ := by
-          exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-        obtain ⟨rA, rB⟩ := ih (false :: L) q (by omega)
-        rw [hHm1] at rA
-        have s2 : step 2289 ⟨false, false :: L, Hm - 1⟩ = some ⟨false, L, 2 * Hm⟩ := by
-          exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        have htot := Runs.trans' (Runs.more s1 rB) (Runs.trans' rA (s2 ▸ Runs.one _))
-        rwa [heq_t] at htot
-      · have s1 : step 2289 ⟨true, L, 2 * Hm + 1⟩ = some ⟨true, true :: L, Hm⟩ := by
-          exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-        obtain ⟨rA, rB⟩ := ih (true :: L) q (by omega)
-        rw [hHm1] at rA
-        have s2 : step 2289 ⟨false, true :: L, Hm - 1⟩ = some ⟨false, L, 2 * Hm + 1⟩ := by
-          exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        have htot := Runs.trans' (Runs.more s1 rB) (Runs.trans' rA (s2 ▸ Runs.one _))
-        rwa [heq_t] at htot
-
-lemma bound_2289 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 2289 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  obtain ⟨m, q, heq, hm, _, _⟩ := exists_trailing_ones input
-  have hmn : m ≤ n := hm.trans (bitlen_le_of_lt_pow hf.2)
-  have hpow : 2 ^ (m + 1) ≤ 2 ^ (n + 1) := Nat.pow_le_pow_right (by norm_num) (by omega)
-  have hpow2 : 2 ^ (n + 2) = 2 * 2 ^ (n + 1) := by ring
-  have hge4 : 4 ≤ 2 ^ (n + 1) := by
-    have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ n + 1 by omega); omega
-  cases m with
-  | zero =>
-    simp only [pow_zero, one_mul, Nat.sub_self, add_zero] at heq
-    rw [heq] at hrun
-    have hlast : step 2289 ⟨false, [], 2 * q⟩ = none := step_concrete_out_nil (rd := 0) (by omega) (by decide)
-    have := Runs.det_halt hrun (hlast ▸ Runs.one _)
-    exact le_bound_of_exp hn (by omega)
-  | succ m' =>
-    have haux := (run_2289_aux (m' + 1) [] q (by omega)).1
-    rw [← heq] at haux
-    have hev : (2 ^ (m' + 1) * (2 * q) + (2 ^ (m' + 1) - 2)) % 2 = 0 := by
-      have : 2 ^ (m' + 1) = 2 * 2 ^ m' := by ring
-      have : 2 ^ (m' + 1) * (2 * q) = 2 * (2 ^ (m' + 1) * q) := by ring
-      have : 1 ≤ 2 ^ m' := Nat.one_le_pow m' 2 (by norm_num)
-      omega
-    have hlast : step 2289 ⟨false, [], 2 ^ (m' + 1) * (2 * q) + (2 ^ (m' + 1) - 2)⟩ = none :=
-      step_concrete_out_nil hev (by decide)
-    have hdet := Runs.det_halt hrun (Runs.trans' haux (hlast ▸ Runs.one _))
-    have h2ge : 2 ≤ 2 ^ (m' + 1 + 1) := by
-      have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 1 ≤ m' + 1 + 1 by omega); omega
-    exact le_bound_of_exp hn (by omega)
-
-/-! ### Rule 1953: A0=(B,1,I) A1=(A,1,O) B0=(A,0,O) B1=(B,0,I) -/
-
-lemma run_1953_aux : ∀ (m : ℕ) (L : List Bool) (q : ℕ), 0 < m →
-    Runs 1953 ⟨true, L, 2 ^ m * (2 * q) + (2 ^ m - 1)⟩ (2 ^ (m + 2) - 4)
-      (some ⟨false, L, 2 ^ m * (2 * q) + (2 ^ m - 1)⟩) := by
-  intro m
-  induction m with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    cases k with
-    | zero =>
-      simp only [pow_one, Nat.reduceSub, Nat.reduceAdd]
-      have h1 : step 1953 ⟨true, L, 2 * (2 * q) + 1⟩ = some ⟨true, false :: L, 2 * q⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have h2 : step 1953 ⟨true, false :: L, 2 * q⟩ = some ⟨false, L, 4 * q⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      have h3 : step 1953 ⟨false, L, 4 * q⟩ = some ⟨true, true :: L, 2 * q⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have h4 : step 1953 ⟨true, true :: L, 2 * q⟩ = some ⟨false, L, 2 * (2 * q) + 1⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      exact Runs.more h1 (Runs.more h2 (Runs.more h3 (h4 ▸ Runs.one _)))
-    | succ k' =>
-      set m := k' + 1
-      set Hm := 2 ^ m * (2 * q) + (2 ^ m - 1)
-      have hpow : 2 ≤ 2 ^ m := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 1 ≤ m by omega); omega
-      have h2m : 2 ^ (m + 1) = 2 * 2 ^ m := by ring
-      have h2q : 2 ^ (m + 1) * (2 * q) = 2 * (2 ^ m * (2 * q)) := by ring
-      have hH : 2 ^ (m + 1) * (2 * q) + (2 ^ (m + 1) - 1) = 2 * Hm + 1 := by omega
-      have hHm_odd : Hm % 2 = 1 := by
-        have : 2 ^ m * (2 * q) = 2 * (2 ^ m * q) := by ring
-        have : 2 ^ m = 2 * 2 ^ k' := by ring
-        omega
-      rw [hH]
-      have s1 : step 1953 ⟨true, L, 2 * Hm + 1⟩ = some ⟨true, false :: L, Hm⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have r1 := ih (false :: L) q (by omega)
-      have s2 : step 1953 ⟨false, false :: L, Hm⟩ = some ⟨false, L, 2 * Hm⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := true) hHm_odd (by simp; try omega) (by decide) (by decide) (by decide)
-      have s3 : step 1953 ⟨false, L, 2 * Hm⟩ = some ⟨true, true :: L, Hm⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have r2 := ih (true :: L) q (by omega)
-      have s4 : step 1953 ⟨false, true :: L, Hm⟩ = some ⟨false, L, 2 * Hm + 1⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := true) hHm_odd (by simp; try omega) (by decide) (by decide) (by decide)
-      have htot := Runs.trans' (Runs.more s1 r1)
-        (Runs.trans' (Runs.more s2 (Runs.more s3 r2)) (s4 ▸ Runs.one _))
-      have h4 : 4 ≤ 2 ^ (m + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ m + 2 by omega); omega
-      have heq : 2 ^ (m + 2) - 4 + 1 + (2 ^ (m + 2) - 4 + 1 + 1 + 1) = 2 ^ (m + 1 + 2) - 4 := by
-        have : 2 ^ (m + 1 + 2) = 2 * 2 ^ (m + 2) := by ring
-        omega
-      rwa [heq] at htot
-
-lemma bound_1953 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 1953 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  by_cases hodd : input % 2 = 1
-  · have hlast : step 1953 ⟨false, [], input⟩ = none := step_concrete_out_nil hodd (by decide)
-    have := Runs.det_halt hrun (hlast ▸ Runs.one _)
-    exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-  · have hev : input % 2 = 0 := by omega
-    have hstep : step 1953 ⟨false, [], input⟩ = some ⟨true, [true], input / 2⟩ :=
-      step_concrete_in hev (by decide) (by decide) (by decide)
-    obtain ⟨m, q, heq, hm, _, _⟩ := exists_trailing_ones (input / 2)
-    have hdiv_lt : input / 2 < 2 ^ (n - 1) := by
-      have hlt := hf.2
-      have : 2 ^ n = 2 * 2 ^ (n - 1) := by
-        cases n with | zero => omega | succ u => simp [pow_succ']
-      omega
-    have hmn : m ≤ n - 1 := hm.trans (bitlen_le_of_lt_pow hdiv_lt)
-    cases m with
-    | zero =>
-      simp only [pow_zero, one_mul, Nat.sub_self, add_zero] at heq
-      rw [heq] at hstep
-      have s2 : step 1953 ⟨true, [true], 2 * q⟩ = some ⟨false, [], 4 * q + 1⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      have s3 : step 1953 ⟨false, [], 4 * q + 1⟩ = none := step_concrete_out_nil (rd := 1) (by omega) (by decide)
-      have := Runs.det_halt hrun (Runs.more hstep (Runs.more s2 (s3 ▸ Runs.one _)))
-      exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-    | succ m' =>
-      have haux := run_1953_aux (m' + 1) [true] q (by omega)
-      rw [← heq] at haux
-      have hodd2 : (input / 2) % 2 = 1 := by
-        rw [heq]
-        have : 2 ^ (m' + 1) = 2 * 2 ^ m' := by ring
-        have : 2 ^ (m' + 1) * (2 * q) = 2 * (2 ^ (m' + 1) * q) := by ring
-        have : 1 ≤ 2 ^ m' := Nat.one_le_pow m' 2 (by norm_num)
-        omega
-      have s2 : step 1953 ⟨false, [true], input / 2⟩ = some ⟨false, [], 2 * (input / 2) + 1⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := true) hodd2 (by simp; try omega) (by decide) (by decide) (by decide)
-      have s3 : step 1953 ⟨false, [], 2 * (input / 2) + 1⟩ = none :=
-        step_concrete_out_nil (rd := 1) (by omega) (by decide)
-      have hdet := Runs.det_halt hrun (Runs.trans' (Runs.more hstep haux) (Runs.more s2 (s3 ▸ Runs.one _)))
-      have h4 : 4 ≤ 2 ^ (m' + 1 + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ m' + 1 + 2 by omega); omega
-      have hpow : 2 ^ (m' + 1 + 2) ≤ 2 ^ (n + 1) := Nat.pow_le_pow_right (by norm_num) (by omega)
-      have hpow2 : 2 ^ (n + 2) = 2 * 2 ^ (n + 1) := by ring
-      have hge4 : 4 ≤ 2 ^ (n + 1) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ n + 1 by omega); omega
-      exact le_bound_of_exp hn (by omega)
-
-/-! ### Rule 3626: A0=(A,0,I) A1=(B,1,O) B0=(A,1,I) B1=(B,0,O) -/
-
-lemma run_3626_aux : ∀ (z : ℕ) (L : List Bool) (q : ℕ), 0 < z →
-    Runs 3626 ⟨false, L, 2 ^ z * (2 * q + 1)⟩ (2 ^ (z + 2) - 4)
-      (some ⟨true, L, 2 ^ z * (2 * q + 1) + 1⟩) := by
-  intro z
-  induction z with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    cases k with
-    | zero =>
-      norm_num only
-      have h1 : step 3626 ⟨false, L, 2 * (2 * q + 1)⟩ = some ⟨false, false :: L, 2 * q + 1⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have h2 : step 3626 ⟨false, false :: L, 2 * q + 1⟩ = some ⟨true, L, 4 * q + 2⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      have h3 : step 3626 ⟨true, L, 4 * q + 2⟩ = some ⟨false, true :: L, 2 * q + 1⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have h4 : step 3626 ⟨false, true :: L, 2 * q + 1⟩ = some ⟨true, L, 2 * (2 * q + 1) + 1⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      exact Runs.more h1 (Runs.more h2 (Runs.more h3 (h4 ▸ Runs.one _)))
-    | succ k' =>
-      set z := k' + 1
-      set Hz := 2 ^ z * (2 * q + 1)
-      have h2z : 2 ^ (z + 1) * (2 * q + 1) = 2 * Hz := by ring
-      have hHz_ev : Hz % 2 = 0 := by
-        have : Hz = 2 * (2 ^ k' * (2 * q + 1)) := by change 2 ^ (k' + 1) * (2 * q + 1) = _; ring
-        omega
-      rw [h2z]
-      have s1 : step 3626 ⟨false, L, 2 * Hz⟩ = some ⟨false, false :: L, Hz⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have r1 := ih (false :: L) q (by omega)
-      have s2 : step 3626 ⟨true, false :: L, Hz + 1⟩ = some ⟨true, L, 2 * Hz⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      have s3 : step 3626 ⟨true, L, 2 * Hz⟩ = some ⟨false, true :: L, Hz⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have r2 := ih (true :: L) q (by omega)
-      have s4 : step 3626 ⟨true, true :: L, Hz + 1⟩ = some ⟨true, L, 2 * Hz + 1⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      have htot := Runs.trans' (Runs.more s1 r1)
-        (Runs.trans' (Runs.more s2 (Runs.more s3 r2)) (s4 ▸ Runs.one _))
-      have h4 : 4 ≤ 2 ^ (z + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ z + 2 by omega); omega
-      have heq : 2 ^ (z + 2) - 4 + 1 + (2 ^ (z + 2) - 4 + 1 + 1 + 1) = 2 ^ (z + 1 + 2) - 4 := by
-        have : 2 ^ (z + 1 + 2) = 2 * 2 ^ (z + 2) := by ring
-        omega
-      rwa [heq] at htot
-
-lemma bound_3626 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 3626 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  by_cases h0 : input = 0
-  · subst h0
-    exact False.elim (Runs.never_halts (fun c => c.stateB = false ∧ c.high = 0)
-      (fun c ⟨hs, hz⟩ => by
-      have hst : step 3626 c = some ⟨false, false :: c.lower, 0⟩ := by
-        rw [step_eq_if, hs, hz]
-        have h1 : trOut 3626 false 0 = false := by decide
-        have h2 : trStateB 3626 false 0 = false := by decide
-        have h3 : trWrite 3626 false 0 = false := by decide
-        simp [h1, h2, h3]
-      exact ⟨_, hst, rfl, rfl⟩) ⟨rfl, rfl⟩ hrun)
-  · obtain ⟨z, q, heq, hbl⟩ := exists_trailing_zeros (by omega : 0 < input)
-    have hzn : z ≤ n - 1 := by have := bitlen_le_of_lt_pow hf.2; omega
-    have hpow : 2 ^ (z + 2) ≤ 2 ^ (n + 2) := Nat.pow_le_pow_right (by norm_num) (by omega)
-    cases z with
-    | zero =>
-      simp only [pow_zero, one_mul] at heq
-      rw [heq] at hrun
-      have hlast : step 3626 ⟨false, [], 2 * q + 1⟩ = none := step_concrete_out_nil (rd := 1) (by omega) (by decide)
-      have := Runs.det_halt hrun (hlast ▸ Runs.one _)
-      exact le_bound_of_exp hn (by omega)
-    | succ z' =>
-      have haux := run_3626_aux (z' + 1) [] q (by omega)
-      rw [← heq] at haux
-      have hodd : (input + 1) % 2 = 1 := by
-        rw [heq]
-        have : 2 ^ (z' + 1) * (2 * q + 1) = 2 * (2 ^ z' * (2 * q + 1)) := by ring
-        omega
-      have hlast : step 3626 ⟨true, [], input + 1⟩ = none := step_concrete_out_nil hodd (by decide)
-      have hdet := Runs.det_halt hrun (Runs.trans' haux (hlast ▸ Runs.one _))
-      have h4 : 4 ≤ 2 ^ (z' + 1 + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ z' + 1 + 2 by omega); omega
-      exact le_bound_of_exp hn (by omega)
-
-/-! ### Rule 3717: A0=(A,1,I) A1=(B,1,O) B0=(B,0,O) B1=(A,0,I) -/
-
-lemma run_3717_aux : ∀ (z : ℕ) (L : List Bool) (q : ℕ), 0 < z →
-    Runs 3717 ⟨false, L, 2 ^ z * (2 * q + 1)⟩ (2 ^ (z + 2) - 4)
-      (some ⟨true, L, 2 ^ z * (2 * q + 1)⟩) := by
-  intro z
-  induction z with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    cases k with
-    | zero =>
-      norm_num only
-      have h1 : step 3717 ⟨false, L, 2 * (2 * q + 1)⟩ = some ⟨false, true :: L, 2 * q + 1⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have h2 : step 3717 ⟨false, true :: L, 2 * q + 1⟩ = some ⟨true, L, 4 * q + 3⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      have h3 : step 3717 ⟨true, L, 4 * q + 3⟩ = some ⟨false, false :: L, 2 * q + 1⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have h4 : step 3717 ⟨false, false :: L, 2 * q + 1⟩ = some ⟨true, L, 2 * (2 * q + 1)⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      exact Runs.more h1 (Runs.more h2 (Runs.more h3 (h4 ▸ Runs.one _)))
-    | succ k' =>
-      set z := k' + 1
-      set Hz := 2 ^ z * (2 * q + 1)
-      have h2z : 2 ^ (z + 1) * (2 * q + 1) = 2 * Hz := by ring
-      have hHz_ev : Hz % 2 = 0 := by
-        have : Hz = 2 * (2 ^ k' * (2 * q + 1)) := by change 2 ^ (k' + 1) * (2 * q + 1) = _; ring
-        omega
-      rw [h2z]
-      have s1 : step 3717 ⟨false, L, 2 * Hz⟩ = some ⟨false, true :: L, Hz⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have r1 := ih (true :: L) q (by omega)
-      have s2 : step 3717 ⟨true, true :: L, Hz⟩ = some ⟨true, L, 2 * Hz + 1⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := false) hHz_ev (by simp; try omega) (by decide) (by decide) (by decide)
-      have s3 : step 3717 ⟨true, L, 2 * Hz + 1⟩ = some ⟨false, false :: L, Hz⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have r2 := ih (false :: L) q (by omega)
-      have s4 : step 3717 ⟨true, false :: L, Hz⟩ = some ⟨true, L, 2 * Hz⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := false) hHz_ev (by simp; try omega) (by decide) (by decide) (by decide)
-      have htot := Runs.trans' (Runs.more s1 r1)
-        (Runs.trans' (Runs.more s2 (Runs.more s3 r2)) (s4 ▸ Runs.one _))
-      have h4 : 4 ≤ 2 ^ (z + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ z + 2 by omega); omega
-      have heq : 2 ^ (z + 2) - 4 + 1 + (2 ^ (z + 2) - 4 + 1 + 1 + 1) = 2 ^ (z + 1 + 2) - 4 := by
-        have : 2 ^ (z + 1 + 2) = 2 * 2 ^ (z + 2) := by ring
-        omega
-      rwa [heq] at htot
-
-lemma bound_3717 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 3717 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  by_cases h0 : input = 0
-  · subst h0
-    exact False.elim (Runs.never_halts (fun c => c.stateB = false ∧ c.high = 0)
-      (fun c ⟨hs, hz⟩ => by
-      have hst : step 3717 c = some ⟨false, true :: c.lower, 0⟩ := by
-        rw [step_eq_if, hs, hz]
-        have h1 : trOut 3717 false 0 = false := by decide
-        have h2 : trStateB 3717 false 0 = false := by decide
-        have h3 : trWrite 3717 false 0 = true := by decide
-        simp [h1, h2, h3]
-      exact ⟨_, hst, rfl, rfl⟩) ⟨rfl, rfl⟩ hrun)
-  · obtain ⟨z, q, heq, hbl⟩ := exists_trailing_zeros (by omega : 0 < input)
-    have hzn : z ≤ n - 1 := by have := bitlen_le_of_lt_pow hf.2; omega
-    have hpow : 2 ^ (z + 2) ≤ 2 ^ (n + 2) := Nat.pow_le_pow_right (by norm_num) (by omega)
-    cases z with
-    | zero =>
-      simp only [pow_zero, one_mul] at heq
-      rw [heq] at hrun
-      have hlast : step 3717 ⟨false, [], 2 * q + 1⟩ = none := step_concrete_out_nil (rd := 1) (by omega) (by decide)
-      have := Runs.det_halt hrun (hlast ▸ Runs.one _)
-      exact le_bound_of_exp hn (by omega)
-    | succ z' =>
-      have haux := run_3717_aux (z' + 1) [] q (by omega)
-      rw [← heq] at haux
-      have hev : input % 2 = 0 := by
-        rw [heq]
-        have : 2 ^ (z' + 1) * (2 * q + 1) = 2 * (2 ^ z' * (2 * q + 1)) := by ring
-        omega
-      have hlast : step 3717 ⟨true, [], input⟩ = none := step_concrete_out_nil hev (by decide)
-      have hdet := Runs.det_halt hrun (Runs.trans' haux (hlast ▸ Runs.one _))
-      have h4 : 4 ≤ 2 ^ (z' + 1 + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ z' + 1 + 2 by omega); omega
-      exact le_bound_of_exp hn (by omega)
-
-/-! ### Rule 924: A0=(B,1,I) A1=(A,0,O) B0=(B,0,I) B1=(A,1,O) -/
-
-lemma run_924_aux : ∀ (z : ℕ) (L : List Bool) (q : ℕ), 0 < z →
-    Runs 924 ⟨false, L, 2 ^ z * (2 * q + 1)⟩ (2 ^ (z + 1) - 2)
-      (some ⟨false, L, 2 ^ z * (2 * q + 1) + 1⟩) ∧
-    Runs 924 ⟨true, L, 2 ^ z * (2 * q + 1)⟩ (2 ^ (z + 1) - 2)
-      (some ⟨false, L, 2 ^ z * (2 * q + 1)⟩) := by
-  intro z
-  induction z with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    cases k with
-    | zero =>
-      norm_num only
-      constructor
-      · have h1 : step 924 ⟨false, L, 2 * (2 * q + 1)⟩ = some ⟨true, true :: L, 2 * q + 1⟩ := by
-          exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-        have h2 : step 924 ⟨true, true :: L, 2 * q + 1⟩ = some ⟨false, L, 2 * (2 * q + 1) + 1⟩ := by
-          exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        exact Runs.more h1 (h2 ▸ Runs.one _)
-      · have h1 : step 924 ⟨true, L, 2 * (2 * q + 1)⟩ = some ⟨true, false :: L, 2 * q + 1⟩ := by
-          exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-        have h2 : step 924 ⟨true, false :: L, 2 * q + 1⟩ = some ⟨false, L, 2 * (2 * q + 1)⟩ := by
-          exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        exact Runs.more h1 (h2 ▸ Runs.one _)
-    | succ k' =>
-      set z := k' + 1
-      set Hz := 2 ^ z * (2 * q + 1)
-      have h2z : 2 ^ (z + 1) * (2 * q + 1) = 2 * Hz := by ring
-      have hHz_ev : Hz % 2 = 0 := by
-        have : Hz = 2 * (2 ^ k' * (2 * q + 1)) := by change 2 ^ (k' + 1) * (2 * q + 1) = _; ring
-        omega
-      have h2ge : 2 ≤ 2 ^ (z + 1) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 1 ≤ z + 1 by omega); omega
-      have heq_t : 2 ^ (z + 1) - 2 + 1 + (2 ^ (z + 1) - 2 + 1) = 2 ^ (z + 1 + 1) - 2 := by
-        have : 2 ^ (z + 1 + 1) = 2 * 2 ^ (z + 1) := by ring
-        omega
-      rw [h2z]
-      constructor
-      · have s1 : step 924 ⟨false, L, 2 * Hz⟩ = some ⟨true, true :: L, Hz⟩ := by
-          exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-        obtain ⟨rA, rB⟩ := ih (true :: L) q (by omega)
-        have s2 : step 924 ⟨false, true :: L, Hz + 1⟩ = some ⟨false, L, 2 * Hz + 1⟩ := by
-          exact step_out_cons_eq (rd := 1) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        have htot := Runs.trans' (Runs.more s1 rB) (Runs.trans' rA (s2 ▸ Runs.one _))
-        rwa [heq_t] at htot
-      · have s1 : step 924 ⟨true, L, 2 * Hz⟩ = some ⟨true, false :: L, Hz⟩ := by
-          exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-        obtain ⟨rA, rB⟩ := ih (false :: L) q (by omega)
-        have s2 : step 924 ⟨false, false :: L, Hz + 1⟩ = some ⟨false, L, 2 * Hz⟩ := by
-          exact step_out_cons_eq (rd := 1) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        have htot := Runs.trans' (Runs.more s1 rB) (Runs.trans' rA (s2 ▸ Runs.one _))
-        rwa [heq_t] at htot
-
-lemma bound_924 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 924 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  by_cases h0 : input = 0
-  · subst h0
-    exact False.elim (Runs.never_halts (fun c => c.high = 0)
-      (fun c hz => by
-      cases hs : c.stateB
-      · have hst : step 924 c = some ⟨true, true :: c.lower, 0⟩ := by
-          rw [step_eq_if, hs, hz]
-          have h1 : trOut 924 false 0 = false := by decide
-          have h2 : trStateB 924 false 0 = true := by decide
-          have h3 : trWrite 924 false 0 = true := by decide
-          simp [h1, h2, h3]
-        exact ⟨_, hst, rfl⟩
-      · have hst : step 924 c = some ⟨true, false :: c.lower, 0⟩ := by
-          rw [step_eq_if, hs, hz]
-          have h1 : trOut 924 true 0 = false := by decide
-          have h2 : trStateB 924 true 0 = true := by decide
-          have h3 : trWrite 924 true 0 = false := by decide
-          simp [h1, h2, h3]
-        exact ⟨_, hst, rfl⟩) rfl hrun)
-  · obtain ⟨z, q, heq, hbl⟩ := exists_trailing_zeros (by omega : 0 < input)
-    have hzn : z ≤ n - 1 := by have := bitlen_le_of_lt_pow hf.2; omega
-    have hpow : 2 ^ (z + 1) ≤ 2 ^ n := Nat.pow_le_pow_right (by norm_num) (by omega)
-    have hpow2 : 2 ^ (n + 2) = 4 * 2 ^ n := by ring
-    have hge2 : 2 ≤ 2 ^ n := by have := Nat.pow_le_pow_right (by norm_num : 0 < 2) hn; simpa using this
-    cases z with
-    | zero =>
-      simp only [pow_zero, one_mul] at heq
-      rw [heq] at hrun
-      have hlast : step 924 ⟨false, [], 2 * q + 1⟩ = none := step_concrete_out_nil (rd := 1) (by omega) (by decide)
-      have := Runs.det_halt hrun (hlast ▸ Runs.one _)
-      exact le_bound_of_exp hn (by omega)
-    | succ z' =>
-      have haux := (run_924_aux (z' + 1) [] q (by omega)).1
-      rw [← heq] at haux
-      have hodd : (input + 1) % 2 = 1 := by
-        rw [heq]
-        have : 2 ^ (z' + 1) * (2 * q + 1) = 2 * (2 ^ z' * (2 * q + 1)) := by ring
-        omega
-      have hlast : step 924 ⟨false, [], input + 1⟩ = none := step_concrete_out_nil hodd (by decide)
-      have hdet := Runs.det_halt hrun (Runs.trans' haux (hlast ▸ Runs.one _))
-      have h2ge : 2 ≤ 2 ^ (z' + 1 + 1) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 1 ≤ z' + 1 + 1 by omega); omega
-      exact le_bound_of_exp hn (by omega)
-
-/-! ### Rule 2142: A0=(A,0,O) A1=(B,0,I) B0=(B,1,I) B1=(A,1,O) -/
-
-lemma run_2142_aux : ∀ (z : ℕ) (L : List Bool) (q : ℕ), 0 < z →
-    Runs 2142 ⟨true, L, 2 ^ z * (2 * q + 1)⟩ (2 ^ (z + 2) - 4)
-      (some ⟨false, L, 2 ^ z * (2 * q + 1)⟩) := by
-  intro z
-  induction z with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    cases k with
-    | zero =>
-      norm_num only
-      have h1 : step 2142 ⟨true, L, 2 * (2 * q + 1)⟩ = some ⟨true, true :: L, 2 * q + 1⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have h2 : step 2142 ⟨true, true :: L, 2 * q + 1⟩ = some ⟨false, L, 4 * q + 3⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      have h3 : step 2142 ⟨false, L, 4 * q + 3⟩ = some ⟨true, false :: L, 2 * q + 1⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have h4 : step 2142 ⟨true, false :: L, 2 * q + 1⟩ = some ⟨false, L, 2 * (2 * q + 1)⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      exact Runs.more h1 (Runs.more h2 (Runs.more h3 (h4 ▸ Runs.one _)))
-    | succ k' =>
-      set z := k' + 1
-      set Hz := 2 ^ z * (2 * q + 1)
-      have h2z : 2 ^ (z + 1) * (2 * q + 1) = 2 * Hz := by ring
-      have hHz_ev : Hz % 2 = 0 := by
-        have : Hz = 2 * (2 ^ k' * (2 * q + 1)) := by change 2 ^ (k' + 1) * (2 * q + 1) = _; ring
-        omega
-      rw [h2z]
-      have s1 : step 2142 ⟨true, L, 2 * Hz⟩ = some ⟨true, true :: L, Hz⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have r1 := ih (true :: L) q (by omega)
-      have s2 : step 2142 ⟨false, true :: L, Hz⟩ = some ⟨false, L, 2 * Hz + 1⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := false) hHz_ev (by simp; try omega) (by decide) (by decide) (by decide)
-      have s3 : step 2142 ⟨false, L, 2 * Hz + 1⟩ = some ⟨true, false :: L, Hz⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have r2 := ih (false :: L) q (by omega)
-      have s4 : step 2142 ⟨false, false :: L, Hz⟩ = some ⟨false, L, 2 * Hz⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := false) hHz_ev (by simp; try omega) (by decide) (by decide) (by decide)
-      have htot := Runs.trans' (Runs.more s1 r1)
-        (Runs.trans' (Runs.more s2 (Runs.more s3 r2)) (s4 ▸ Runs.one _))
-      have h4 : 4 ≤ 2 ^ (z + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ z + 2 by omega); omega
-      have heq : 2 ^ (z + 2) - 4 + 1 + (2 ^ (z + 2) - 4 + 1 + 1 + 1) = 2 ^ (z + 1 + 2) - 4 := by
-        have : 2 ^ (z + 1 + 2) = 2 * 2 ^ (z + 2) := by ring
-        omega
-      rwa [heq] at htot
-
-lemma bound_2142 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 2142 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  by_cases hev : input % 2 = 0
-  · have hlast : step 2142 ⟨false, [], input⟩ = none := step_concrete_out_nil hev (by decide)
-    have := Runs.det_halt hrun (hlast ▸ Runs.one _)
-    exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-  · have hodd : input % 2 = 1 := by omega
-    have hstep : step 2142 ⟨false, [], input⟩ = some ⟨true, [false], input / 2⟩ :=
-      step_concrete_in hodd (by decide) (by decide) (by decide)
-    by_cases hd0 : input / 2 = 0
-    · rw [hd0] at hstep
-      obtain ⟨k1, _, hr1⟩ := Runs.split (hstep ▸ Runs.one _) hrun
-      exact False.elim (Runs.never_halts (fun c => c.stateB = true ∧ c.high = 0)
-        (fun c ⟨hs, hz⟩ => by
-      have hst : step 2142 c = some ⟨true, true :: c.lower, 0⟩ := by
-        rw [step_eq_if, hs, hz]
-        have h1 : trOut 2142 true 0 = false := by decide
-        have h2 : trStateB 2142 true 0 = true := by decide
-        have h3 : trWrite 2142 true 0 = true := by decide
-        simp [h1, h2, h3]
-      exact ⟨_, hst, rfl, rfl⟩) ⟨rfl, rfl⟩ hr1)
-    · obtain ⟨z, q, heq, hbl⟩ := exists_trailing_zeros (by omega : 0 < input / 2)
-      have hdiv_lt : input / 2 < 2 ^ (n - 1) := by
-        have hlt := hf.2
-        have : 2 ^ n = 2 * 2 ^ (n - 1) := by
-          cases n with | zero => omega | succ u => simp [pow_succ']
-        omega
-      have hzn : z + 1 ≤ n - 1 := by have := bitlen_le_of_lt_pow hdiv_lt; omega
-      cases z with
-      | zero =>
-        simp only [pow_zero, one_mul] at heq
-        rw [heq] at hstep
-        have s2 : step 2142 ⟨true, [false], 2 * q + 1⟩ = some ⟨false, [], 4 * q + 2⟩ := by
-          exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        have s3 : step 2142 ⟨false, [], 4 * q + 2⟩ = none := step_concrete_out_nil (rd := 0) (by omega) (by decide)
-        have := Runs.det_halt hrun (Runs.more hstep (Runs.more s2 (s3 ▸ Runs.one _)))
-        exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-      | succ z' =>
-        have haux := run_2142_aux (z' + 1) [false] q (by omega)
-        rw [← heq] at haux
-        have hev2 : (input / 2) % 2 = 0 := by
-          rw [heq]
-          have : 2 ^ (z' + 1) * (2 * q + 1) = 2 * (2 ^ z' * (2 * q + 1)) := by ring
-          omega
-        have s2 : step 2142 ⟨false, [false], input / 2⟩ = some ⟨false, [], 2 * (input / 2)⟩ := by
-          exact step_out_cons_eq (rd := 0) (w := false) hev2 (by simp; try omega) (by decide) (by decide) (by decide)
-        have s3 : step 2142 ⟨false, [], 2 * (input / 2)⟩ = none :=
-          step_concrete_out_nil (rd := 0) (by omega) (by decide)
-        have hdet := Runs.det_halt hrun (Runs.trans' (Runs.more hstep haux) (Runs.more s2 (s3 ▸ Runs.one _)))
-        have h4 : 4 ≤ 2 ^ (z' + 1 + 2) := by
-          have := Nat.pow_le_pow_right (by norm_num : 1 ≤ 2) (show 2 ≤ z' + 1 + 2 by omega); omega
-        have hpow : 2 ^ (z' + 1 + 2) ≤ 2 ^ n := Nat.pow_le_pow_right (by norm_num) (by omega)
-        have hpow2 : 2 ^ (n + 2) = 4 * 2 ^ n := by ring
-        have hge2 : 2 ≤ 2 ^ n := by have := Nat.pow_le_pow_right (by norm_num : 0 < 2) hn; simpa using this
-        exact le_bound_of_exp hn (by omega)
-
-/-! ## Section 4: The 5 Linear Special Rules (2207, 2506, 2947, 3427, 3854) -/
-
-/-! ### Rule 2207: A0=(A,1,I) A1=(B,0,I) B0=(B,1,O) B1=(A,1,O) -> ≤ 7 -/
-
-def endsTT : List Bool → Prop
-  | [true, true] => True
-  | _ :: rest => endsTT rest
-  | _ => False
-
-lemma endsTT_cons (b : Bool) {L : List Bool} (h : endsTT L) : endsTT (b :: L) := by
-  cases L with
-  | nil => exact h.elim
-  | cons x xs =>
-    cases xs with
-    | nil => cases x <;> exact h.elim
-    | cons y ys => simp only [endsTT]; exact h
-
-def inv2207 (c : Config) : Prop :=
-  (c.stateB = false ∧ c.lower = [] ∧ (c.high % 8 = 0 ∨ c.high % 8 = 4 ∨ c.high % 8 = 6 ∨ c.high % 8 = 7)) ∨
-  (c.stateB = false ∧ c.lower = [true] ∧ (c.high % 4 = 0 ∨ c.high % 4 = 2 ∨ c.high % 4 = 3)) ∨
-  (c.stateB = true ∧ c.lower = [false] ∧ c.high % 4 = 3) ∨
-  (c.stateB = true ∧ c.lower = [true] ∧ c.high % 4 = 3) ∨
-  (c.stateB = true ∧ c.lower = [false, true] ∧ c.high % 2 = 1) ∨
-  endsTT c.lower
-
-lemma inv2207_step (c : Config) (hc : inv2207 c) : ∃ d, step 2207 c = some d ∧ inv2207 d := by
-  have stepA0 (c' : Config) (hs : c'.stateB = false) (hm : c'.high % 2 = 0) :
-      step 2207 c' = some ⟨false, true :: c'.lower, c'.high / 2⟩ := by
-    rw [step_eq_if, hs, hm]
-    have h1 : trOut 2207 false 0 = false := by decide
-    have h2 : trStateB 2207 false 0 = false := by decide
-    have h3 : trWrite 2207 false 0 = true := by decide
-    simp [h1, h2, h3]
-  have stepA1 (c' : Config) (hs : c'.stateB = false) (hm : c'.high % 2 = 1) :
-      step 2207 c' = some ⟨true, false :: c'.lower, c'.high / 2⟩ := by
-    rw [step_eq_if, hs, hm]
-    have h1 : trOut 2207 false 1 = false := by decide
-    have h2 : trStateB 2207 false 1 = true := by decide
-    have h3 : trWrite 2207 false 1 = false := by decide
-    simp [h1, h2, h3]
-  have stepB0 (c' : Config) (b : Bool) (L : List Bool) (hs : c'.stateB = true) (hL : c'.lower = b :: L) (hm : c'.high % 2 = 0) :
-      step 2207 c' = some ⟨true, L, 2 * (2 * (c'.high / 2) + 1) + b.toNat⟩ := by
-    rw [step_eq_if, hs, hL, hm]
-    have h1 : trOut 2207 true 0 = true := by decide
-    have h2 : trStateB 2207 true 0 = true := by decide
-    have h3 : trWrite 2207 true 0 = true := by decide
-    simp [h1, h2, h3, outward]
-  have stepB1 (c' : Config) (b : Bool) (L : List Bool) (hs : c'.stateB = true) (hL : c'.lower = b :: L) (hm : c'.high % 2 = 1) :
-      step 2207 c' = some ⟨false, L, 2 * (2 * (c'.high / 2) + 1) + b.toNat⟩ := by
-    rw [step_eq_if, hs, hL, hm]
-    have h1 : trOut 2207 true 1 = true := by decide
-    have h2 : trStateB 2207 true 1 = false := by decide
-    have h3 : trWrite 2207 true 1 = true := by decide
-    simp [h1, h2, h3, outward]
-  rcases hc with ⟨hs, hL, hm⟩ | ⟨hs, hL, hm⟩ | ⟨hs, hL, hm⟩ | ⟨hs, hL, hm⟩ | ⟨hs, hL, hm⟩ | hett
-  · rcases hm with hm | hm | hm | hm
-    · exact ⟨_, hL ▸ stepA0 c hs (by omega), Or.inr (Or.inl ⟨rfl, rfl, Or.inl (by dsimp only; omega)⟩)⟩
-    · exact ⟨_, hL ▸ stepA0 c hs (by omega), Or.inr (Or.inl ⟨rfl, rfl, Or.inr (Or.inl (by dsimp only; omega))⟩)⟩
-    · exact ⟨_, hL ▸ stepA0 c hs (by omega), Or.inr (Or.inl ⟨rfl, rfl, Or.inr (Or.inr (by dsimp only; omega))⟩)⟩
-    · exact ⟨_, hL ▸ stepA1 c hs (by omega), Or.inr (Or.inr (Or.inl ⟨rfl, rfl, by dsimp only; omega⟩))⟩
-  · rcases hm with hm | hm | hm
-    · exact ⟨⟨false, [true, true], c.high / 2⟩, hL ▸ stepA0 c hs (by omega), Or.inr (Or.inr (Or.inr (Or.inr (Or.inr trivial))))⟩
-    · exact ⟨⟨false, [true, true], c.high / 2⟩, hL ▸ stepA0 c hs (by omega), Or.inr (Or.inr (Or.inr (Or.inr (Or.inr trivial))))⟩
-    · exact ⟨_, hL ▸ stepA1 c hs (by omega), Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, rfl, by dsimp only; omega⟩))))⟩
-  · exact ⟨_, stepB1 c false [] hs hL (by omega), Or.inl ⟨rfl, rfl, Or.inr (Or.inr (Or.inl (by dsimp only; simp; omega)))⟩⟩
-  · exact ⟨_, stepB1 c true [] hs hL (by omega), Or.inl ⟨rfl, rfl, Or.inr (Or.inr (Or.inr (by dsimp only; simp; omega)))⟩⟩
-  · exact ⟨_, stepB1 c false [true] hs hL hm, Or.inr (Or.inl ⟨rfl, rfl, Or.inr (Or.inl (by dsimp only; simp; omega))⟩)⟩
-  · cases hsb : c.stateB
-    · have hm : c.high % 2 = 0 ∨ c.high % 2 = 1 := by omega
-      rcases hm with hm | hm
-      · exact ⟨_, stepA0 c hsb hm, Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (endsTT_cons true hett)))))⟩
-      · exact ⟨_, stepA1 c hsb hm, Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (endsTT_cons false hett)))))⟩
-    · cases hL : c.lower with
-      | nil => rw [hL] at hett; exact hett.elim
-      | cons b rest =>
-        cases hrest : rest with
-        | nil => rw [hL, hrest] at hett; cases b <;> exact hett.elim
-        | cons b2 rest2 =>
-          cases hrest2 : rest2 with
-          | nil =>
-            rw [hL, hrest, hrest2] at hett
-            cases b <;> cases b2
-            · exact hett.elim
-            · exact hett.elim
-            · exact hett.elim
-            · have hm : c.high % 2 = 0 ∨ c.high % 2 = 1 := by omega
-              rcases hm with hm | hm
-              · exact ⟨_, stepB0 c true [true] hsb (by rw [hL, hrest, hrest2]) hm, Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, rfl, by dsimp only; simp; omega⟩)))⟩
-              · exact ⟨_, stepB1 c true [true] hsb (by rw [hL, hrest, hrest2]) hm, Or.inr (Or.inl ⟨rfl, rfl, Or.inr (Or.inr (by dsimp only; simp; omega))⟩)⟩
-          | cons b3 rest3 =>
-            rw [hL, hrest, hrest2] at hett
-            have hett' : endsTT (b2 :: b3 :: rest3) := by simp only [endsTT] at hett; exact hett
-            have hm : c.high % 2 = 0 ∨ c.high % 2 = 1 := by omega
-            rcases hm with hm | hm
-            · exact ⟨_, stepB0 c b (b2 :: b3 :: rest3) hsb (by rw [hL, hrest, hrest2]) hm, Or.inr (Or.inr (Or.inr (Or.inr (Or.inr hett'))))⟩
-            · exact ⟨_, stepB1 c b (b2 :: b3 :: rest3) hsb (by rw [hL, hrest, hrest2]) hm, Or.inr (Or.inr (Or.inr (Or.inr (Or.inr hett'))))⟩
-
-lemma bound_2207 {n input k : ℕ} (hrun : Runs 2207 ⟨false, [], input⟩ k none) :
-    k ≤ bound n := by
-  have hm : input % 8 = 0 ∨ input % 8 = 1 ∨ input % 8 = 2 ∨ input % 8 = 3 ∨
-      input % 8 = 4 ∨ input % 8 = 5 ∨ input % 8 = 6 ∨ input % 8 = 7 := by omega
-  rcases hm with hm | hm | hm | hm | hm | hm | hm | hm
-  · exact False.elim (Runs.never_halts inv2207 inv2207_step (Or.inl ⟨rfl, rfl, Or.inl hm⟩) hrun)
-  · set q := input / 8; have hq : input = 8 * q + 1 := by omega
-    rw [hq] at hrun
-    have s1 : step 2207 ⟨false, [], 8 * q + 1⟩ = some ⟨true, [false], 4 * q⟩ :=
-      step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-    have s2 : step 2207 ⟨true, [false], 4 * q⟩ = some ⟨true, [], 8 * q + 2⟩ :=
-      step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; omega) (by decide) (by decide) (by decide)
-    have s3 : step 2207 ⟨true, [], 8 * q + 2⟩ = none :=
-      step_concrete_out_nil (rd := 0) (by omega) (by decide)
-    have := Runs.det_halt hrun (Runs.more s1 (Runs.more s2 (s3 ▸ Runs.one _)))
-    exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-  · set q := input / 8; have hq : input = 8 * q + 2 := by omega
-    rw [hq] at hrun
-    have s1 : step 2207 ⟨false, [], 8 * q + 2⟩ = some ⟨false, [true], 4 * q + 1⟩ :=
-      step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-    have s2 : step 2207 ⟨false, [true], 4 * q + 1⟩ = some ⟨true, [false, true], 2 * q⟩ :=
-      step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-    have s3 : step 2207 ⟨true, [false, true], 2 * q⟩ = some ⟨true, [true], 4 * q + 2⟩ :=
-      step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; omega) (by decide) (by decide) (by decide)
-    have s4 : step 2207 ⟨true, [true], 4 * q + 2⟩ = some ⟨true, [], 8 * q + 7⟩ :=
-      step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; omega) (by decide) (by decide) (by decide)
-    have s5 : step 2207 ⟨true, [], 8 * q + 7⟩ = none :=
-      step_concrete_out_nil (rd := 1) (by omega) (by decide)
-    have := Runs.det_halt hrun (Runs.more s1 (Runs.more s2 (Runs.more s3 (Runs.more s4 (s5 ▸ Runs.one _)))))
-    exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-  · -- input % 8 = 3 -> 7 steps
-    set q := input / 8
-    have hq : input = 8 * q + 3 := by omega
-    rw [hq] at hrun
-    have s1 : step 2207 ⟨false, [], 8 * q + 3⟩ = some ⟨true, [false], 4 * q + 1⟩ := by
-      exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-    have s2 : step 2207 ⟨true, [false], 4 * q + 1⟩ = some ⟨false, [], 8 * q + 2⟩ := by
-      exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-    have s3 : step 2207 ⟨false, [], 8 * q + 2⟩ = some ⟨false, [true], 4 * q + 1⟩ := by
-      exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-    have s4 : step 2207 ⟨false, [true], 4 * q + 1⟩ = some ⟨true, [false, true], 2 * q⟩ := by
-      exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-    have s5 : step 2207 ⟨true, [false, true], 2 * q⟩ = some ⟨true, [true], 4 * q + 2⟩ := by
-      exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-    have s6 : step 2207 ⟨true, [true], 4 * q + 2⟩ = some ⟨true, [], 8 * q + 7⟩ := by
-      exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-    have s7 : step 2207 ⟨true, [], 8 * q + 7⟩ = none := step_concrete_out_nil (rd := 1) (by omega) (by decide)
-    have := Runs.det_halt hrun (Runs.more s1 (Runs.more s2 (Runs.more s3 (Runs.more s4 (Runs.more s5 (Runs.more s6 (s7 ▸ Runs.one _)))))))
-    exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-  · exact False.elim (Runs.never_halts inv2207 inv2207_step (Or.inl ⟨rfl, rfl, Or.inr (Or.inl hm)⟩) hrun)
-  · set q := input / 8; have hq : input = 8 * q + 5 := by omega
-    rw [hq] at hrun
-    have s1 : step 2207 ⟨false, [], 8 * q + 5⟩ = some ⟨true, [false], 4 * q + 2⟩ :=
-      step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-    have s2 : step 2207 ⟨true, [false], 4 * q + 2⟩ = some ⟨true, [], 8 * q + 6⟩ :=
-      step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; omega) (by decide) (by decide) (by decide)
-    have s3 : step 2207 ⟨true, [], 8 * q + 6⟩ = none :=
-      step_concrete_out_nil (rd := 0) (by omega) (by decide)
-    have := Runs.det_halt hrun (Runs.more s1 (Runs.more s2 (s3 ▸ Runs.one _)))
-    exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-  · exact False.elim (Runs.never_halts inv2207 inv2207_step (Or.inl ⟨rfl, rfl, Or.inr (Or.inr (Or.inl hm))⟩) hrun)
-  · exact False.elim (Runs.never_halts inv2207 inv2207_step (Or.inl ⟨rfl, rfl, Or.inr (Or.inr (Or.inr hm))⟩) hrun)
-
-/-! ### Rules 2506 & 2947: Alternating-L 2-phase (≤ 2n + 3) -/
-
-def alt2506 : Bool → List Bool → Prop
-  | _, [] => True
-  | true, false :: L => alt2506 false L
-  | false, true :: L => alt2506 true L
-  | _, _ => False
-
-lemma run_2506_out : ∀ (L : List Bool) (sb : Bool) (h : ℕ),
-    alt2506 sb L → ((sb = false ∧ h % 2 = 0) ∨ (sb = true ∧ h % 2 = 1)) →
-    Runs 2506 ⟨sb, L, h⟩ (L.length + 1) none := by
+    obtain ⟨t₂, rfl, hr₂⟩ := runs_of_step_some_none hs h₂
+    exact congrArg (· + 1) (ih hz hr₂)
+
+lemma runs_det {rule : ℕ} {c : Config} {k₁ k₂ : ℕ}
+    (h₁ : Runs rule c k₁ none) (h₂ : Runs rule c k₂ none) : k₁ = k₂ :=
+  runs_det_aux h₁ rfl h₂
+
+lemma runs_same_len_det {rule : ℕ} {c : Config} {k : ℕ} {z₁ z₂ : Option Config}
+    (h₁ : Runs rule c k z₁) (h₂ : Runs rule c k z₂) : z₁ = z₂ := by
+  induction h₁ generalizing z₂ with
+  | one c =>
+    cases h₂ with
+    | one => rfl
+    | more _ hr => have := runs_pos hr; omega
+  | more hs hr₁ ih =>
+    cases h₂ with
+    | one => have := runs_pos hr₁; omega
+    | more hs₂ hr₂ =>
+      rw [hs] at hs₂; injection hs₂ with hd; subst hd
+      exact ih hr₂
+
+lemma runs_trans_aux {rule : ℕ} {c d : Config} {k₁ k₂ : ℕ} {z₁ z : Option Config}
+    (h₁ : Runs rule c k₁ z₁) (hz : z₁ = some d) (h₂ : Runs rule d k₂ z) :
+    Runs rule c (k₁ + k₂) z := by
+  induction h₁ with
+  | one c => simpa [Nat.add_comm 1 k₂] using Runs.more hz h₂
+  | @more c' d' t' z' hs _ ih =>
+    have hsub : Runs rule d' (t' + k₂) z := ih hz
+    have heq : (t' + 1) + k₂ = (t' + k₂) + 1 := by omega
+    rw [heq]; exact Runs.more hs hsub
+
+lemma runs_trans {rule : ℕ} {c d : Config} {k₁ k₂ : ℕ} {z : Option Config}
+    (h₁ : Runs rule c k₁ (some d)) (h₂ : Runs rule d k₂ z) :
+    Runs rule c (k₁ + k₂) z :=
+  runs_trans_aux h₁ rfl h₂
+
+def SubRun (rule : ℕ) (s : Bool) (h : ℕ) (k : ℕ) (es : Bool) (eh : ℕ) : Prop :=
+  ∀ L : List Bool, Runs rule ⟨s, L, h⟩ k (outward es eh L)
+
+lemma subRun_pos {rule : ℕ} {s : Bool} {h k : ℕ} {es : Bool} {eh : ℕ}
+    (hr : SubRun rule s h k es eh) : 1 ≤ k :=
+  runs_pos (hr [])
+
+lemma subRun_det {rule : ℕ} {s : Bool} {h k₁ k₂ : ℕ} {es₁ es₂ : Bool} {eh₁ eh₂ : ℕ}
+    (h₁ : SubRun rule s h k₁ es₁ eh₁) (h₂ : SubRun rule s h k₂ es₂ eh₂) :
+    k₁ = k₂ ∧ es₁ = es₂ ∧ eh₁ = eh₂ := by
+  have hk : k₁ = k₂ := runs_det (h₁ []) (h₂ [])
+  subst hk
+  have hz := runs_same_len_det (h₁ [false]) (h₂ [false])
+  simp only [outward, Bool.toNat_false, Nat.add_zero] at hz
+  injection hz with hc
+  injection hc with hs hh
+  exact ⟨rfl, hs, by omega⟩
+
+def decodeStepFast (rule : ℕ) (s : Bool) (bOdd : Bool) : Bool × Bool × Bool :=
+  let shift := (if s then 0 else 6) + (if bOdd then 3 else 0)
+  let d := Nat.land (Nat.shiftRight rule shift) 7
+  (Nat.ble 4 d, Nat.ble 2 (Nat.land d 3), Nat.beq (Nat.land d 1) 1)
+
+lemma shiftRight_eq_div (n k : ℕ) : Nat.shiftRight n k = n / 2 ^ k :=
+  Nat.shiftRight_eq_div_pow n k
+
+lemma shiftRight_1 (n : ℕ) : Nat.shiftRight n 1 = n / 2 := by
+  rw [shiftRight_eq_div]; simp
+
+lemma shiftRight_2 (n : ℕ) : Nat.shiftRight n 2 = n / 4 := by
+  rw [shiftRight_eq_div]; norm_num
+
+lemma shiftRight_3 (n : ℕ) : Nat.shiftRight n 3 = n / 8 := by
+  rw [shiftRight_eq_div]; norm_num
+
+lemma shiftLeft_1 (k : ℕ) : Nat.shiftLeft 1 k = 2 ^ k := by
+  simp [Nat.shiftLeft_eq]
+
+lemma land_eq_mod_8 (n : ℕ) : Nat.land n 7 = n % 8 := by
+  change n &&& (2 ^ 3 - 1) = n % 2 ^ 3
+  exact Nat.and_two_pow_sub_one_eq_mod n 3
+
+lemma land_eq_mod_4 (n : ℕ) : Nat.land n 3 = n % 4 := by
+  change n &&& (2 ^ 2 - 1) = n % 2 ^ 2
+  exact Nat.and_two_pow_sub_one_eq_mod n 2
+
+lemma land_eq_mod_2 (n : ℕ) : Nat.land n 1 = n % 2 := by
+  change n &&& (2 ^ 1 - 1) = n % 2 ^ 1
+  exact Nat.and_two_pow_sub_one_eq_mod n 1
+
+lemma ble_eq_decide (a b : ℕ) : Nat.ble a b = decide (a ≤ b) := by
+  by_cases h : a ≤ b
+  · rw [decide_eq_true h]; exact Nat.ble_eq.mpr h
+  · rw [decide_eq_false h]
+    cases hb : Nat.ble a b
+    · rfl
+    · exfalso; exact h (Nat.ble_eq.mp hb)
+
+lemma beq_eq_decide (a b : ℕ) : Nat.beq a b = decide (a = b) := by
+  by_cases h : a = b
+  · subst h; simp
+  · rw [decide_eq_false h]
+    cases hb : Nat.beq a b
+    · rfl
+    · exfalso; exact h (Nat.eq_of_beq_eq_true hb)
+
+lemma testBit_zero_eq (h : ℕ) : Nat.testBit h 0 = decide (h % 2 = 1) := by
+  simp [Nat.testBit_zero]
+
+lemma step_eq_decodeFast (rule : ℕ) (s : Bool) (L : List Bool) (h : ℕ) :
+    step rule ⟨s, L, h⟩ =
+      let (ns, w, isOut) := decodeStepFast rule s (Nat.testBit h 0)
+      if isOut then outward ns (2 * (h / 2) + w.toNat) L
+      else some ⟨ns, w :: L, h / 2⟩ := by
+  dsimp only [step, decodeStepFast]
+  rw [testBit_zero_eq]
+  have hshift : (if s then 0 else 6) + (if decide (h % 2 = 1) then 3 else 0) =
+      3 * ((if s then 0 else 2) + h % 2) := by
+    have : h % 2 = 0 ∨ h % 2 = 1 := by omega
+    rcases this with h0 | h1
+    · cases s <;> simp [h0]
+    · cases s <;> simp [h1]
+  rw [hshift, shiftRight_eq_div, land_eq_mod_8, land_eq_mod_4, land_eq_mod_2]
+  have hpow8 : (2 : ℕ) ^ (3 * ((if s then 0 else 2) + h % 2)) = 8 ^ ((if s then 0 else 2) + h % 2) := by
+    rw [pow_mul]; norm_num
+  rw [hpow8, ble_eq_decide, ble_eq_decide, beq_eq_decide]
+  by_cases hd : (rule / 8 ^ ((if s then 0 else 2) + h % 2) % 8) % 2 = 1
+  · simp [hd]
+  · simp [-Bool.not_eq_true]
+
+lemma subRun_outF {rule : ℕ} {s : Bool} {h : ℕ} {ns w : Bool}
+    (hd : decodeStepFast rule s (Nat.testBit h 0) = (ns, w, true)) :
+    SubRun rule s h 1 ns (2 * (h / 2) + w.toNat) := by
   intro L
-  induction L with
-  | nil =>
-    intro sb h _ hcond
-    rcases hcond with ⟨rfl, hm⟩ | ⟨rfl, hm⟩
-    · exact (step_concrete_out_nil (rule := 2506) (sb := false) hm (by decide)) ▸ Runs.one _
-    · exact (step_concrete_out_nil (rule := 2506) (sb := true) hm (by decide)) ▸ Runs.one _
-  | cons b L' ih =>
-    intro sb h halt hcond
-    rcases hcond with ⟨rfl, hm⟩ | ⟨rfl, hm⟩
-    · cases b with
-      | false => exact halt.elim
-      | true =>
-        have hs : step 2506 ⟨false, true :: L', h⟩ = some ⟨true, L', 2 * (2 * (h / 2) + 1) + 1⟩ :=
-          step_out_cons_eq (rd := 0) (w := true) hm rfl (by decide) (by decide) (by decide)
-        exact Runs.more hs (ih true _ halt (Or.inr ⟨rfl, by omega⟩))
-    · cases b with
-      | true => exact halt.elim
-      | false =>
-        have hs : step 2506 ⟨true, false :: L', h⟩ = some ⟨false, L', 2 * (2 * (h / 2) + 0) + 0⟩ :=
-          step_out_cons_eq (rd := 1) (w := false) hm rfl (by decide) (by decide) (by decide)
-        exact Runs.more hs (ih false _ halt (Or.inl ⟨rfl, by omega⟩))
+  have hs : step rule ⟨s, L, h⟩ = outward ns (2 * (h / 2) + w.toNat) L := by
+    rw [step_eq_decodeFast, hd]; rfl
+  rw [← hs]; exact Runs.one _
 
-lemma bound_2506_gen : ∀ (bl : ℕ) (sb : Bool) (L : List Bool) (h k : ℕ),
-    bitlen h ≤ bl → alt2506 sb L → Runs 2506 ⟨sb, L, h⟩ k none →
-    k ≤ 2 * bl + L.length + 3 := by
-  intro bl
-  induction bl with
-  | zero =>
-    intro sb L h k hbl halt hrun
-    have hh0 : h = 0 := by cases h with | zero => rfl | succ m => simp [bitlen] at hbl
-    subst hh0
-    cases sb with
-    | false =>
-      have := Runs.det_halt hrun (run_2506_out L false 0 halt (Or.inl ⟨rfl, rfl⟩))
-      omega
-    | true =>
-      have hs : step 2506 ⟨true, L, 0⟩ = some ⟨false, true :: L, 0⟩ :=
-        step_concrete_in (rd := 0) rfl (by decide) (by decide) (by decide)
-      have hout := run_2506_out (true :: L) false 0 halt (Or.inl ⟨rfl, rfl⟩)
-      have := Runs.det_halt hrun (Runs.more hs hout)
-      simp at this; omega
-  | succ m ih =>
-    intro sb L h k hbl halt hrun
-    cases sb with
-    | false =>
-      by_cases hm : h % 2 = 0
-      · have := Runs.det_halt hrun (run_2506_out L false h halt (Or.inl ⟨rfl, hm⟩))
-        omega
-      · have hs : step 2506 ⟨false, L, h⟩ = some ⟨true, false :: L, h / 2⟩ :=
-          step_in_eq (rd := 1) (by omega) rfl (by decide) (by decide) (by decide)
-        obtain ⟨k', hk', hr'⟩ := Runs.split (hs ▸ Runs.one _) hrun
-        have hbl' : bitlen (h / 2) ≤ m := by
-          have := bitlen_two_mul_add (h := h / 2) (b := 1) (by norm_num) (by omega)
-          have h2 : 2 * (h / 2) + 1 = h := by omega
-          rw [h2] at this; omega
-        have := ih true (false :: L) (h / 2) k' hbl' halt hr'
-        simp at this; omega
-    | true =>
-      by_cases hm : h % 2 = 1
-      · have := Runs.det_halt hrun (run_2506_out L true h halt (Or.inr ⟨rfl, hm⟩))
-        omega
-      · have hs : step 2506 ⟨true, L, h⟩ = some ⟨false, true :: L, h / 2⟩ :=
-          step_in_eq (rd := 0) (by omega) rfl (by decide) (by decide) (by decide)
-        obtain ⟨k', hk', hr'⟩ := Runs.split (hs ▸ Runs.one _) hrun
-        have hbl' : bitlen (h / 2) ≤ m := by
-          by_cases h0 : h = 0
-          · subst h0; simp [bitlen]
-          · have := bitlen_two_mul_add (h := h / 2) (b := 0) (by norm_num) (by omega)
-            have h2 : 2 * (h / 2) + 0 = h := by omega
-            rw [h2] at this; omega
-        have := ih false (true :: L) (h / 2) k' hbl' halt hr'
-        simp at this; omega
-
-lemma bound_2506 {n input k : ℕ} (hf : fits n input)
-    (hrun : Runs 2506 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  have := bound_2506_gen n false [] input k (bitlen_le_of_lt_pow hf.2) trivial hrun
-  exact le_bound_of_quad (le_quad_sub_one (by simp at this; nlinarith))
-
-def alt2947 : Bool → List Bool → Prop
-  | _, [] => True
-  | true, true :: L => alt2947 false L
-  | false, false :: L => alt2947 true L
-  | _, _ => False
-
-lemma run_2947_out : ∀ (L : List Bool) (sb : Bool) (h : ℕ),
-    alt2947 sb L → ((sb = false ∧ h % 2 = 1) ∨ (sb = true ∧ h % 2 = 0)) →
-    Runs 2947 ⟨sb, L, h⟩ (L.length + 1) none := by
+lemma subRun_inF {rule : ℕ} {s : Bool} {h : ℕ} {ns w : Bool}
+    {k₁ k₂ : ℕ} {es₁ es : Bool} {eh₁ eh : ℕ}
+    (hd : decodeStepFast rule s (Nat.testBit h 0) = (ns, w, false))
+    (h₁ : SubRun rule ns (h / 2) k₁ es₁ eh₁)
+    (h₂ : SubRun rule es₁ (2 * eh₁ + w.toNat) k₂ es eh) :
+    SubRun rule s h (1 + k₁ + k₂) es eh := by
   intro L
-  induction L with
-  | nil =>
-    intro sb h _ hcond
-    rcases hcond with ⟨rfl, hm⟩ | ⟨rfl, hm⟩
-    · exact (step_concrete_out_nil (rule := 2947) (sb := false) hm (by decide)) ▸ Runs.one _
-    · exact (step_concrete_out_nil (rule := 2947) (sb := true) hm (by decide)) ▸ Runs.one _
-  | cons b L' ih =>
-    intro sb h halt hcond
-    rcases hcond with ⟨rfl, hm⟩ | ⟨rfl, hm⟩
-    · cases b with
-      | true => exact halt.elim
-      | false =>
-        have hs : step 2947 ⟨false, false :: L', h⟩ = some ⟨true, L', 2 * (2 * (h / 2) + 0) + 0⟩ :=
-          step_out_cons_eq (rd := 1) (w := false) hm rfl (by decide) (by decide) (by decide)
-        exact Runs.more hs (ih true _ halt (Or.inr ⟨rfl, by omega⟩))
-    · cases b with
-      | false => exact halt.elim
-      | true =>
-        have hs : step 2947 ⟨true, true :: L', h⟩ = some ⟨false, L', 2 * (2 * (h / 2) + 1) + 1⟩ :=
-          step_out_cons_eq (rd := 0) (w := true) hm rfl (by decide) (by decide) (by decide)
-        exact Runs.more hs (ih false _ halt (Or.inl ⟨rfl, by omega⟩))
+  have hs : step rule ⟨s, L, h⟩ = some ⟨ns, w :: L, h / 2⟩ := by
+    rw [step_eq_decodeFast, hd]; rfl
+  have h12 := runs_trans (h₁ (w :: L)) (h₂ L)
+  have heq : 1 + k₁ + k₂ = (k₁ + k₂) + 1 := by omega
+  rw [heq]; exact Runs.more hs h12
 
-lemma bound_2947_gen : ∀ (bl : ℕ) (sb : Bool) (L : List Bool) (h k : ℕ),
-    bitlen h ≤ bl → alt2947 sb L → Runs 2947 ⟨sb, L, h⟩ k none →
-    k ≤ 2 * bl + L.length + 3 := by
-  intro bl
-  induction bl with
-  | zero =>
-    intro sb L h k hbl halt hrun
-    have hh0 : h = 0 := by cases h with | zero => rfl | succ m => simp [bitlen] at hbl
-    subst hh0
-    cases sb with
-    | true =>
-      have := Runs.det_halt hrun (run_2947_out L true 0 halt (Or.inr ⟨rfl, rfl⟩))
-      omega
-    | false =>
-      have hs : step 2947 ⟨false, L, 0⟩ = some ⟨true, true :: L, 0⟩ :=
-        step_concrete_in (rd := 0) rfl (by decide) (by decide) (by decide)
-      have hout := run_2947_out (true :: L) true 0 halt (Or.inr ⟨rfl, rfl⟩)
-      have := Runs.det_halt hrun (Runs.more hs hout)
-      simp at this; omega
-  | succ m ih =>
-    intro sb L h k hbl halt hrun
-    cases sb with
-    | false =>
-      by_cases hm : h % 2 = 1
-      · have := Runs.det_halt hrun (run_2947_out L false h halt (Or.inl ⟨rfl, hm⟩))
-        omega
-      · have hs : step 2947 ⟨false, L, h⟩ = some ⟨true, true :: L, h / 2⟩ :=
-          step_in_eq (rd := 0) (by omega) rfl (by decide) (by decide) (by decide)
-        obtain ⟨k', hk', hr'⟩ := Runs.split (hs ▸ Runs.one _) hrun
-        have hbl' : bitlen (h / 2) ≤ m := by
-          by_cases h0 : h = 0
-          · subst h0; simp [bitlen]
-          · have := bitlen_two_mul_add (h := h / 2) (b := 0) (by norm_num) (by omega)
-            have h2 : 2 * (h / 2) + 0 = h := by omega
-            rw [h2] at this; omega
-        have := ih true (true :: L) (h / 2) k' hbl' halt hr'
-        simp at this; omega
-    | true =>
-      by_cases hm : h % 2 = 0
-      · have := Runs.det_halt hrun (run_2947_out L true h halt (Or.inr ⟨rfl, hm⟩))
-        omega
-      · have hs : step 2947 ⟨true, L, h⟩ = some ⟨false, false :: L, h / 2⟩ :=
-          step_in_eq (rd := 1) (by omega) rfl (by decide) (by decide) (by decide)
-        obtain ⟨k', hk', hr'⟩ := Runs.split (hs ▸ Runs.one _) hrun
-        have hbl' : bitlen (h / 2) ≤ m := by
-          have := bitlen_two_mul_add (h := h / 2) (b := 1) (by norm_num) (by omega)
-          have h2 : 2 * (h / 2) + 1 = h := by omega
-          rw [h2] at this; omega
-        have := ih false (false :: L) (h / 2) k' hbl' halt hr'
-        simp at this; omega
-
-lemma bound_2947 {n input k : ℕ} (hf : fits n input)
-    (hrun : Runs 2947 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  have := bound_2947_gen n false [] input k (bitlen_le_of_lt_pow hf.2) trivial hrun
-  exact le_bound_of_quad (le_quad_sub_one (by simp at this; nlinarith))
-
-/-! ### Rule 3427: A0=(B,0,O) A1=(B,1,I) B0=(A,1,O) B1=(B,0,I) -> ≤ 2n + 9 -/
-
-lemma out_3427_pairs : ∀ (j : ℕ) (L : List Bool) (q : ℕ), 0 < j →
-    ∃ u, Runs 3427 ⟨true, List.replicate (2 * j) false ++ L, 2 * q⟩ (2 * j)
-      (some ⟨true, L, 4 * u⟩) := by
-  intro j
-  induction j with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    have hrep : List.replicate (2 * (k + 1)) false ++ L = false :: false :: (List.replicate (2 * k) false ++ L) := by
-      have : 2 * (k + 1) = (2 * k) + 1 + 1 := by omega
-      rw [this, List.replicate_succ, List.replicate_succ, List.cons_append, List.cons_append]
-    rw [hrep]
-    have s1 : step 3427 ⟨true, false :: false :: (List.replicate (2 * k) false ++ L), 2 * q⟩ =
-        some ⟨false, false :: (List.replicate (2 * k) false ++ L), 4 * q + 2⟩ := by
-      exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-    have s2 : step 3427 ⟨false, false :: (List.replicate (2 * k) false ++ L), 4 * q + 2⟩ =
-        some ⟨true, List.replicate (2 * k) false ++ L, 4 * (2 * q + 1)⟩ := by
-      exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-    cases k with
-    | zero =>
-      simp only [mul_zero, List.replicate_zero, List.nil_append] at s1 s2 ⊢
-      exact ⟨2 * q + 1, Runs.more s1 (s2 ▸ Runs.one _)⟩
-    | succ k' =>
-      obtain ⟨u, hrem⟩ := ih L (2 * (2 * q + 1)) (by omega)
-      have h4 : 2 * (2 * (2 * q + 1)) = 4 * (2 * q + 1) := by ring
-      rw [h4] at hrem
-      exact ⟨u, Runs.more s1 (Runs.more s2 hrem)⟩
-
-lemma finish_3427_B_4v1 (v : ℕ) : Runs 3427 ⟨true, [], 4 * v + 1⟩ 3 none := by
-  have s1 : step 3427 ⟨true, [], 4 * v + 1⟩ = some ⟨true, [false], 2 * v⟩ := by
-    exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-  have s2 : step 3427 ⟨true, [false], 2 * v⟩ = some ⟨false, [], 4 * v + 2⟩ := by
-    exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-  have s3 : step 3427 ⟨false, [], 4 * v + 2⟩ = none := step_concrete_out_nil (rd := 0) (by omega) (by decide)
-  exact Runs.more s1 (Runs.more s2 (s3 ▸ Runs.one _))
-
-lemma finish_3427_A_8v3 (v : ℕ) : Runs 3427 ⟨false, [], 8 * v + 3⟩ 7 none := by
-  have s1 : step 3427 ⟨false, [], 8 * v + 3⟩ = some ⟨true, [true], 4 * v + 1⟩ := by
-    exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-  have s2 : step 3427 ⟨true, [true], 4 * v + 1⟩ = some ⟨true, [false, true], 2 * v⟩ := by
-    exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-  have s3 : step 3427 ⟨true, [false, true], 2 * v⟩ = some ⟨false, [true], 4 * v + 2⟩ := by
-    exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-  have s4 : step 3427 ⟨false, [true], 4 * v + 2⟩ = some ⟨true, [], 4 * (2 * v + 1) + 1⟩ := by
-    exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-  exact Runs.more s1 (Runs.more s2 (Runs.more s3 (Runs.more s4 (finish_3427_B_4v1 (2 * v + 1)))))
-
-lemma bound_3427_from_4q3 {x k : ℕ} (hx : x % 4 = 3) (hrun : Runs 3427 ⟨false, [], x⟩ k none) :
-    k ≤ 2 * bitlen x + 7 := by
-  obtain ⟨m, q, heq, hm, _, _⟩ := exists_trailing_ones x
-  have hm2 : 2 ≤ m := by
-    cases m with
-    | zero => simp at heq; omega
-    | succ m' =>
-      cases m' with
-      | zero => simp at heq; omega
-      | succ _ => omega
-  have s1 : step 3427 ⟨false, [], x⟩ = some ⟨true, [true], x / 2⟩ :=
-    step_in_eq (rd := 1) (by omega) rfl (by decide) (by decide) (by decide)
-  have hxdiv : x / 2 = 2 ^ (m - 1) * (2 * q) + (2 ^ (m - 1) - 1) := by
-    cases m with | zero => omega | succ m' =>
-      have hpow : 1 ≤ 2 ^ m' := Nat.one_le_pow m' 2 (by norm_num)
-      have h2 : 2 ^ (m' + 1) = 2 * 2 ^ m' := by ring
-      have h2q : 2 ^ (m' + 1) * (2 * q) = 2 * (2 ^ m' * (2 * q)) := by ring
-      simp only [Nat.add_sub_cancel]; omega
-  have hin := in_ones_run (rule := 3427) (st := true) (w := false) (by decide) (by decide) (by decide) (m - 1) [true] q (by omega)
-  rw [← hxdiv] at hin
-  obtain ⟨k1, hk1, hr1⟩ := Runs.split (Runs.more s1 hin) hrun
-  by_cases hpar : (m - 1) % 2 = 1
-  · -- m - 1 = 2*j + 1
-    set j := (m - 1) / 2
-    have hmr : m - 1 = 2 * j + 1 := by omega
-    have hto : ∃ v, Runs 3427 ⟨true, List.replicate (m - 1) false ++ [true], 2 * q⟩ (2 * j + 2)
-        (some ⟨true, [], 4 * v + 1⟩) := by
-      rw [hmr]
-      by_cases hj : j = 0
-      · rw [hj]; simp only [mul_zero, zero_add, List.replicate_one, List.singleton_append]
-        have r1 : step 3427 ⟨true, [false, true], 2 * q⟩ = some ⟨false, [true], 4 * q + 2⟩ := by
-          exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        have r2 : step 3427 ⟨false, [true], 4 * q + 2⟩ = some ⟨true, [], 4 * (2 * q + 1) + 1⟩ := by
-          exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        exact ⟨2 * q + 1, Runs.more r1 (r2 ▸ Runs.one _)⟩
-      · obtain ⟨u, hpairs⟩ := out_3427_pairs j [false, true] q (by omega)
-        have hrep : List.replicate (2 * j) false ++ [false, true] = List.replicate (2 * j + 1) false ++ [true] := by
-          rw [← replicate_append_cons]
-        rw [hrep] at hpairs
-        have r1 : step 3427 ⟨true, [false, true], 4 * u⟩ = some ⟨false, [true], 8 * u + 2⟩ := by
-          exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        have r2 : step 3427 ⟨false, [true], 8 * u + 2⟩ = some ⟨true, [], 4 * (4 * u + 1) + 1⟩ := by
-          exact step_out_cons_eq (rd := 0) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-        exact ⟨4 * u + 1, Runs.trans' hpairs (Runs.more r1 (r2 ▸ Runs.one _))⟩
-    obtain ⟨v, hto⟩ := hto
-    have hdet := Runs.det_halt hr1 (Runs.trans' hto (finish_3427_B_4v1 v))
-    omega
-  · -- m - 1 = 2*j (with j ≥ 1 since m ≥ 2 and m-1 even!)
-    set j := (m - 1) / 2
-    have hmr : m - 1 = 2 * j := by omega
-    have hj : 0 < j := by omega
-    obtain ⟨u, hpairs⟩ := out_3427_pairs j [true] q hj
-    rw [← hmr] at hpairs
-    have r1 : step 3427 ⟨true, [true], 4 * u⟩ = some ⟨false, [], 8 * u + 3⟩ := by
-      exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-    have hdet := Runs.det_halt hr1 (Runs.trans' (Runs.trans' hpairs (r1 ▸ Runs.one _)) (finish_3427_A_8v3 u))
-    omega
-
-lemma bound_3427 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 3427 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  have hbl := bitlen_le_of_lt_pow hf.2
-  by_cases hev : input % 2 = 0
-  · have hlast : step 3427 ⟨false, [], input⟩ = none := step_concrete_out_nil hev (by decide)
-    have := Runs.det_halt hrun (hlast ▸ Runs.one _)
-    exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-  · by_cases hm4 : input % 4 = 3
-    · have := bound_3427_from_4q3 hm4 hrun
-      exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-    · -- input = 4*q + 1 -> 2 steps to (false, [], 4*q + 3)
-      set q := input / 4
-      have hq : input = 4 * q + 1 := by omega
-      have s1 : step 3427 ⟨false, [], 4 * q + 1⟩ = some ⟨true, [true], 2 * q⟩ := by
-        exact step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have s2 : step 3427 ⟨true, [true], 2 * q⟩ = some ⟨false, [], 4 * q + 3⟩ := by
-        exact step_out_cons_eq (rd := 0) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      rw [hq] at hrun
-      obtain ⟨k1, hk1, hr1⟩ := Runs.split (Runs.more s1 (s2 ▸ Runs.one _)) hrun
-      have hbl3 : bitlen (4 * q + 3) ≤ n + 1 := by
-        apply bitlen_le_of_lt_pow
-        have : 4 * q + 1 < 2 ^ n := hq ▸ hf.2
-        have h2 : 2 ^ (n + 1) = 2 * 2 ^ n := by ring
-        have h1 : 1 ≤ 2 ^ n := Nat.one_le_pow n 2 (by norm_num)
-        omega
-      have := bound_3427_from_4q3 (by omega) hr1
-      exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-
-/-! ### Rule 3854: A0=(B,0,I) A1=(B,1,O) B0=(B,1,I) B1=(A,0,O) -> ≤ 2n + 9 -/
-
-lemma out_3854_pairs : ∀ (j : ℕ) (L : List Bool) (q : ℕ), 0 < j →
-    ∃ u, Runs 3854 ⟨true, List.replicate (2 * j) true ++ L, 2 * q + 1⟩ (2 * j)
-      (some ⟨true, L, 4 * u + 3⟩) := by
-  intro j
-  induction j with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    have hrep : List.replicate (2 * (k + 1)) true ++ L = true :: true :: (List.replicate (2 * k) true ++ L) := by
-      have : 2 * (k + 1) = (2 * k) + 1 + 1 := by omega
-      rw [this, List.replicate_succ, List.replicate_succ, List.cons_append, List.cons_append]
-    rw [hrep]
-    have s1 : step 3854 ⟨true, true :: true :: (List.replicate (2 * k) true ++ L), 2 * q + 1⟩ =
-        some ⟨false, true :: (List.replicate (2 * k) true ++ L), 4 * q + 1⟩ := by
-      exact step_out_cons_eq (rd := 1) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-    have s2 : step 3854 ⟨false, true :: (List.replicate (2 * k) true ++ L), 4 * q + 1⟩ =
-        some ⟨true, List.replicate (2 * k) true ++ L, 4 * (2 * q) + 3⟩ := by
-      exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-    cases k with
-    | zero =>
-      simp only [mul_zero, List.replicate_zero, List.nil_append] at s1 s2 ⊢
-      exact ⟨2 * q, Runs.more s1 (s2 ▸ Runs.one _)⟩
-    | succ k' =>
-      obtain ⟨u, hrem⟩ := ih L (4 * q + 1) (by omega)
-      have h4 : 2 * (4 * q + 1) + 1 = 4 * (2 * q) + 3 := by ring
-      rw [h4] at hrem
-      exact ⟨u, Runs.more s1 (Runs.more s2 hrem)⟩
-
-lemma finish_3854_B_4v2 (v : ℕ) : Runs 3854 ⟨true, [], 4 * v + 2⟩ 3 none := by
-  have s1 : step 3854 ⟨true, [], 4 * v + 2⟩ = some ⟨true, [true], 2 * v + 1⟩ := by
-    exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-  have s2 : step 3854 ⟨true, [true], 2 * v + 1⟩ = some ⟨false, [], 4 * v + 1⟩ := by
-    exact step_out_cons_eq (rd := 1) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-  have s3 : step 3854 ⟨false, [], 4 * v + 1⟩ = none := step_concrete_out_nil (rd := 1) (by omega) (by decide)
-  exact Runs.more s1 (Runs.more s2 (s3 ▸ Runs.one _))
-
-lemma finish_3854_A_8v4 (v : ℕ) : Runs 3854 ⟨false, [], 8 * v + 4⟩ 7 none := by
-  have s1 : step 3854 ⟨false, [], 8 * v + 4⟩ = some ⟨true, [false], 4 * v + 2⟩ := by
-    exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-  have s2 : step 3854 ⟨true, [false], 4 * v + 2⟩ = some ⟨true, [true, false], 2 * v + 1⟩ := by
-    exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-  have s3 : step 3854 ⟨true, [true, false], 2 * v + 1⟩ = some ⟨false, [false], 4 * v + 1⟩ := by
-    exact step_out_cons_eq (rd := 1) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-  have s4 : step 3854 ⟨false, [false], 4 * v + 1⟩ = some ⟨true, [], 4 * (2 * v) + 2⟩ := by
-    exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-  exact Runs.more s1 (Runs.more s2 (Runs.more s3 (Runs.more s4 (finish_3854_B_4v2 (2 * v)))))
-
-lemma in_zeros_run_B3854 : ∀ (z : ℕ) (L : List Bool) (q : ℕ), 0 < z →
-    Runs 3854 ⟨true, L, 2 ^ z * (2 * q + 1)⟩ z
-      (some ⟨true, List.replicate z true ++ L, 2 * q + 1⟩) := by
-  intro z
-  induction z with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro L q _
-    have h2 : 2 ^ (k + 1) * (2 * q + 1) = 2 * (2 ^ k * (2 * q + 1)) := by ring
-    have hstep : step 3854 ⟨true, L, 2 ^ (k + 1) * (2 * q + 1)⟩ =
-        some ⟨true, true :: L, 2 ^ k * (2 * q + 1)⟩ := by
-      exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-    cases k with
-    | zero =>
-      simp only [pow_zero, one_mul] at hstep ⊢
-      exact hstep ▸ Runs.one _
-    | succ k' =>
-      have hrem := ih (true :: L) q (by omega)
-      rw [replicate_append_cons] at hrem
-      exact Runs.more hstep hrem
-
-lemma bound_3854_from_4q {x k : ℕ} (hx : x % 4 = 0) (hrun : Runs 3854 ⟨false, [], x⟩ k none) :
-    k ≤ 2 * bitlen x + 7 := by
-  by_cases hx0 : x = 0
-  · subst hx0
-    exact False.elim (Runs.never_halts (fun c => c.high = 0)
-      (fun c hz => by
-      cases hs : c.stateB
-      · have hst : step 3854 c = some ⟨true, false :: c.lower, 0⟩ := by
-          rw [step_eq_if, hs, hz]
-          have h1 : trOut 3854 false 0 = false := by decide
-          have h2 : trStateB 3854 false 0 = true := by decide
-          have h3 : trWrite 3854 false 0 = false := by decide
-          simp [h1, h2, h3]
-        exact ⟨_, hst, rfl⟩
-      · have hst : step 3854 c = some ⟨true, true :: c.lower, 0⟩ := by
-          rw [step_eq_if, hs, hz]
-          have h1 : trOut 3854 true 0 = false := by decide
-          have h2 : trStateB 3854 true 0 = true := by decide
-          have h3 : trWrite 3854 true 0 = true := by decide
-          simp [h1, h2, h3]
-        exact ⟨_, hst, rfl⟩) rfl hrun)
-  · obtain ⟨z, q, heq, hbl⟩ := exists_trailing_zeros (by omega : 0 < x)
-    have hz2 : 2 ≤ z := by
-      cases z with
-      | zero => simp at heq; omega
-      | succ z' =>
-        cases z' with
-        | zero => simp at heq; omega
-        | succ _ => omega
-    have s1 : step 3854 ⟨false, [], x⟩ = some ⟨true, [false], x / 2⟩ :=
-      step_in_eq (rd := 0) (by omega) rfl (by decide) (by decide) (by decide)
-    have hxdiv : x / 2 = 2 ^ (z - 1) * (2 * q + 1) := by
-      cases z with | zero => omega | succ z' =>
-        have : 2 ^ (z' + 1) * (2 * q + 1) = 2 * (2 ^ z' * (2 * q + 1)) := by ring
-        simp only [Nat.add_sub_cancel]; omega
-    have hin := in_zeros_run_B3854 (z - 1) [false] q (by omega)
-    rw [← hxdiv] at hin
-    obtain ⟨k1, hk1, hr1⟩ := Runs.split (Runs.more s1 hin) hrun
-    by_cases hpar : (z - 1) % 2 = 1
-    · set j := (z - 1) / 2
-      have hzr : z - 1 = 2 * j + 1 := by omega
-      have hto : ∃ v, Runs 3854 ⟨true, List.replicate (z - 1) true ++ [false], 2 * q + 1⟩ (2 * j + 2)
-          (some ⟨true, [], 4 * v + 2⟩) := by
-        rw [hzr]
-        by_cases hj : j = 0
-        · rw [hj]; simp only [mul_zero, zero_add, List.replicate_one, List.singleton_append]
-          have r1 : step 3854 ⟨true, [true, false], 2 * q + 1⟩ = some ⟨false, [false], 4 * q + 1⟩ := by
-            exact step_out_cons_eq (rd := 1) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-          have r2 : step 3854 ⟨false, [false], 4 * q + 1⟩ = some ⟨true, [], 4 * (2 * q) + 2⟩ := by
-            exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-          exact ⟨2 * q, Runs.more r1 (r2 ▸ Runs.one _)⟩
-        · obtain ⟨u, hpairs⟩ := out_3854_pairs j [true, false] q (by omega)
-          have hrep : List.replicate (2 * j) true ++ [true, false] = List.replicate (2 * j + 1) true ++ [false] := by
-            rw [← replicate_append_cons]
-          rw [hrep] at hpairs
-          have r1 : step 3854 ⟨true, [true, false], 4 * u + 3⟩ = some ⟨false, [false], 8 * u + 5⟩ := by
-            exact step_out_cons_eq (rd := 1) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-          have r2 : step 3854 ⟨false, [false], 8 * u + 5⟩ = some ⟨true, [], 4 * (4 * u + 2) + 2⟩ := by
-            exact step_out_cons_eq (rd := 1) (w := true) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-          exact ⟨4 * u + 2, Runs.trans' hpairs (Runs.more r1 (r2 ▸ Runs.one _))⟩
-      obtain ⟨v, hto⟩ := hto
-      have hdet := Runs.det_halt hr1 (Runs.trans' hto (finish_3854_B_4v2 v))
-      omega
-    · set j := (z - 1) / 2
-      have hzr : z - 1 = 2 * j := by omega
-      have hj : 0 < j := by omega
-      obtain ⟨u, hpairs⟩ := out_3854_pairs j [false] q hj
-      rw [← hzr] at hpairs
-      have r1 : step 3854 ⟨true, [false], 4 * u + 3⟩ = some ⟨false, [], 8 * u + 4⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      have hdet := Runs.det_halt hr1 (Runs.trans' (Runs.trans' hpairs (r1 ▸ Runs.one _)) (finish_3854_A_8v4 u))
-      omega
-
-lemma bound_3854 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 3854 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  have hbl := bitlen_le_of_lt_pow hf.2
-  by_cases hodd : input % 2 = 1
-  · have hlast : step 3854 ⟨false, [], input⟩ = none := step_concrete_out_nil hodd (by decide)
-    have := Runs.det_halt hrun (hlast ▸ Runs.one _)
-    exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-  · by_cases hm4 : input % 4 = 0
-    · have := bound_3854_from_4q hm4 hrun
-      exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-    · set q := input / 4
-      have hq : input = 4 * q + 2 := by omega
-      have s1 : step 3854 ⟨false, [], 4 * q + 2⟩ = some ⟨true, [false], 2 * q + 1⟩ := by
-        exact step_in_eq (rd := 0) (by omega) (by omega) (by decide) (by decide) (by decide)
-      have s2 : step 3854 ⟨true, [false], 2 * q + 1⟩ = some ⟨false, [], 4 * q⟩ := by
-        exact step_out_cons_eq (rd := 1) (w := false) (by omega) (by simp; try omega) (by decide) (by decide) (by decide)
-      rw [hq] at hrun
-      obtain ⟨k1, hk1, hr1⟩ := Runs.split (Runs.more s1 (s2 ▸ Runs.one _)) hrun
-      have hbl0 : bitlen (4 * q) ≤ n := by
-        apply bitlen_le_of_lt_pow
-        have : 4 * q + 2 < 2 ^ n := hq ▸ hf.2
-        omega
-      have := bound_3854_from_4q (by omega) hr1
-      exact le_bound_of_quad (le_quad_sub_one (by nlinarith))
-
-/-! ## Section 5: The 6 Mechanism-B Quadratic Rules (1507, 3555, 2183, 2439, 2242, 2246) -/
-
-def checkSimTrap (rule : ℕ) (isTrap : Config → Bool) : ℕ → Config → Bool
-  | 0, c => isTrap c
-  | f + 1, c =>
-    if isTrap c then true
-    else match step rule c with
-      | none => true
-      | some d => checkSimTrap rule isTrap f d
-
-lemma checkSimTrap_sound {rule : ℕ} {isTrap : Config → Bool}
-    (htrap : ∀ c, isTrap c = true → ∀ k, ¬ Runs rule c k none) :
-    ∀ (f : ℕ) (c : Config) (k : ℕ),
-      checkSimTrap rule isTrap f c = true → Runs rule c k none → k ≤ f := by
-  intro f
-  induction f with
-  | zero =>
-    intro c k hchk hrun
-    exact False.elim (htrap c hchk k hrun)
-  | succ f' ih =>
-    intro c k hchk hrun
-    unfold checkSimTrap at hchk
-    by_cases ht : isTrap c = true
-    · exact False.elim (htrap c ht k hrun)
-    · simp only [ht, Bool.false_eq_true, ↓reduceIte] at hchk
-      cases hs : step rule c with
-      | none =>
-        have := Runs.det_halt hrun (hs ▸ Runs.one _)
-        omega
-      | some d =>
-        rw [hs] at hchk
-        obtain ⟨k', hk', hr'⟩ := Runs.split (hs ▸ Runs.one _) hrun
-        have := ih d k' hchk hr'
-        omega
-
-def checkRange (rule : ℕ) (isTrap : Config → Bool) (lo bnd : ℕ) : ℕ → Bool
-  | 0 => true
-  | j + 1 => checkSimTrap rule isTrap bnd ⟨false, [], lo + j⟩ && checkRange rule isTrap lo bnd j
-
-lemma checkRange_sound {rule : ℕ} {isTrap : Config → Bool}
-    (htrap : ∀ c, isTrap c = true → ∀ k, ¬ Runs rule c k none)
-    {lo m bnd x k : ℕ} (hlo : lo ≤ x) (hhi : x < lo + m)
-    (hchk : checkRange rule isTrap lo bnd m = true)
-    (hrun : Runs rule ⟨false, [], x⟩ k none) : k ≤ bnd := by
-  have hmem : ∀ u, checkRange rule isTrap lo bnd u = true →
-      ∀ j < u, checkSimTrap rule isTrap bnd ⟨false, [], lo + j⟩ = true := by
-    intro u
-    induction u with
-    | zero => intro _ _ hj; omega
-    | succ u' ih =>
-      intro h j hj
-      simp only [checkRange, Bool.and_eq_true] at h
-      by_cases heq : j = u'
-      · subst heq; exact h.1
-      · exact ih h.2 j (by omega)
-  have hsim := hmem m hchk (x - lo) (by omega)
-  have hx : lo + (x - lo) = x := by omega
-  rw [hx] at hsim
-  exact checkSimTrap_sound htrap bnd _ k hsim hrun
-
-def checkSmall6 (rule : ℕ) (isTrap : Config → Bool) : Bool :=
-  checkRange rule isTrap 0 17 2 && checkRange rule isTrap 2 31 2 &&
-  checkRange rule isTrap 4 49 4 && checkRange rule isTrap 8 71 8 &&
-  checkRange rule isTrap 16 125 16 && checkRange rule isTrap 32 253 32
-
-lemma checkSmall6_sound {rule : ℕ} {isTrap : Config → Bool}
-    (htrap : ∀ c, isTrap c = true → ∀ k, ¬ Runs rule c k none)
-    (hchk : checkSmall6 rule isTrap = true)
-    {n input k : ℕ} (hn : 0 < n) (hn6 : n ≤ 6) (hf : fits n input)
-    (hrun : Runs rule ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  unfold checkSmall6 at hchk
-  simp only [Bool.and_eq_true] at hchk
-  obtain ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩ := hchk
-  rcases hf with ⟨hlo, hhi⟩
-  interval_cases n
-  · simpa [bound] using checkRange_sound htrap (by omega) (by omega) h1 hrun
-  · have : 2 ≤ input := by rcases hlo with h | h <;> omega
-    simpa [bound] using checkRange_sound htrap this (by omega) h2 hrun
-  · have : 4 ≤ input := by rcases hlo with h | h <;> omega
-    simpa [bound] using checkRange_sound htrap this (by omega) h3 hrun
-  · have : 8 ≤ input := by rcases hlo with h | h <;> omega
-    simpa [bound] using checkRange_sound htrap this (by omega) h4 hrun
-  · have : 16 ≤ input := by rcases hlo with h | h <;> omega
-    simpa [bound] using checkRange_sound htrap this (by omega) h5 hrun
-  · have : 32 ≤ input := by rcases hlo with h | h <;> omega
-    simpa [bound] using checkRange_sound htrap this (by omega) h6 hrun
-
-def checkSmall7 (rule : ℕ) (isTrap : Config → Bool) : Bool :=
-  checkSmall6 rule isTrap && checkRange rule isTrap 64 509 64
-
-lemma checkSmall7_sound {rule : ℕ} {isTrap : Config → Bool}
-    (htrap : ∀ c, isTrap c = true → ∀ k, ¬ Runs rule c k none)
-    (hchk : checkSmall7 rule isTrap = true)
-    {n input k : ℕ} (hn : 0 < n) (hn7 : n ≤ 7) (hf : fits n input)
-    (hrun : Runs rule ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  unfold checkSmall7 at hchk
-  simp only [Bool.and_eq_true] at hchk
-  by_cases hn6 : n ≤ 6
-  · exact checkSmall6_sound htrap hchk.1 hn hn6 hf hrun
-  · have hn7eq : n = 7 := by omega
-    subst hn7eq
-    rcases hf with ⟨hlo, hhi⟩
-    have h64 : 64 ≤ input := by rcases hlo with h | h <;> omega
-    simpa [bound] using checkRange_sound htrap h64 (by omega) hchk.2 hrun
-
-lemma hZStrict_div2_odd {h : ℕ} (hodd : h % 2 = 1) :
-    hZStrict (h / 2) = hZStrict h := by
-  unfold hZStrict
-  have hb := bitlen_two_mul_add (h := h / 2) (b := 1) (by norm_num) (by omega)
-  have h2 : 2 * (h / 2) + 1 = h := by omega
-  rw [h2] at hb
-  have hp := popc_div2 h
-  rw [hodd] at hp
-  have hle1 := popc_le_bitlen (h / 2)
-  have hle2 := popc_le_bitlen h
-  omega
-
-lemma hZStrict_out_even_write1 {h : ℕ} (hpos : 0 < h) (heven : h % 2 = 0) (b : Bool) :
-    hZStrict (2 * (2 * (h / 2) + 1) + b.toNat) + (if b then 1 else 0) = hZStrict h := by
-  unfold hZStrict
-  have hge2 : 2 ≤ h := by omega
-  have hb1 := bitlen_two_mul_add (h := h / 2) (b := 1) (by norm_num) (by omega)
-  have hb2 := bitlen_two_mul_add (h := 2 * (h / 2) + 1) (b := b.toNat) (by cases b <;> decide) (by omega)
-  have hbh : bitlen h = bitlen (h / 2) + 1 := by
-    have := bitlen_two_mul_add (h := h / 2) (b := 0) (by norm_num) (by omega)
-    have h2 : 2 * (h / 2) + 0 = h := by omega
-    rwa [h2] at this
-  have hp := popc_out h true b
-  rw [heven] at hp
-  simp only [Bool.toNat_true] at hp
-  have hle1 := popc_le_bitlen h
-  have hle2 := popc_le_bitlen (2 * (2 * (h / 2) + 1) + b.toNat)
-  cases b <;> simp at hp hb2 hle2 ⊢ <;> omega
-
-lemma mechB_phase1 {rule : ℕ} (outCond : Bool → ℕ → Bool)
-    (hout_eq : ∀ sb h, trOut rule sb (h % 2) = outCond sb h)
-    (hout_props : ∀ sb h, outCond sb h = true →
-      h % 2 = 0 ∧ trWrite rule sb 0 = true ∧
-      outCond (trStateB rule sb 0) (2 * (2 * (h / 2) + 1) + 0) = true)
-    (S : ℕ) :
-    ∀ (c : Config) (k : ℕ),
-      c.lower.length + bitlen c.high = S →
-      Runs rule c k none →
-      k ≤ (2 * S + 1) * hZStrict c.high +
-          (if outCond c.stateB c.high then c.lower.length + 1 else bitlen c.high + S) ∨
-      ∃ t sb L k', k = t + k' ∧ L.length = S ∧
-        t ≤ (2 * S + 1) * hZStrict c.high +
-            (if outCond c.stateB c.high then c.lower.length + 1 else bitlen c.high + S) ∧
-        Runs rule ⟨sb, L, 0⟩ k' none := by
-  let Φ (c : Config) : ℕ :=
-    (2 * S + 1) * hZStrict c.high +
-    (if outCond c.stateB c.high then c.lower.length + 1 else bitlen c.high + S)
-  intro c k hS hrun
-  generalize hz : (none : Option Config) = z at hrun
-  induction hrun with
-  | one c' =>
-    left
-    by_cases hoc : outCond c'.stateB c'.high = true
-    · simp only [hoc, ↓reduceIte]; omega
-    · have hstep_in : step rule c' ≠ none := by
-        rw [step_eq_if, hout_eq, if_neg hoc]; exact Option.some_ne_none _
-      exact False.elim (hstep_in hz.symm)
-  | more hs hr ih =>
-    rename_i c' d' t' _
-    by_cases h0 : c'.high = 0
-    · right
-      have hlen : c'.lower.length = S := by rw [h0] at hS; simp [bitlen] at hS; exact hS
-      exact ⟨0, c'.stateB, c'.lower, t' + 1, by omega, hlen, by omega,
-        by rw [← h0]; exact Runs.more hs (hz ▸ hr)⟩
-    · have hpos : 0 < c'.high := by omega
-      have hbl_pos : 1 ≤ bitlen c'.high := by
-        cases hc : c'.high with | zero => omega | succ m => simp [bitlen]
-      by_cases hd0 : d'.high = 0
-      · -- Must have moved IN from c'.high = 1, so d'.lower.length = S!
-        have hS' : d'.lower.length = S := by
-          rw [step_eq_if, hout_eq] at hs
-          cases hoc : outCond c'.stateB c'.high
-          · simp only [hoc, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs
-            subst hs; dsimp only at hd0 ⊢
-            have hc1 : c'.high = 1 := by omega
-            rw [hc1] at hS; simp [bitlen] at hS; omega
-          · obtain ⟨hev, hw1, _⟩ := hout_props c'.stateB c'.high hoc
-            simp only [hoc, ↓reduceIte, hev, hw1, Bool.toNat_true] at hs
-            cases hL : c'.lower with
-            | nil => rw [hL] at hs; simp [outward] at hs
-            | cons b L' =>
-              rw [hL] at hs; simp only [outward, Option.some.injEq] at hs
-              subst hs; dsimp only at hd0; omega
-        right
-        refine ⟨1, d'.stateB, d'.lower, t', by omega, hS', ?_, by rw [← hd0]; exact hz ▸ hr⟩
-        split_ifs <;> omega
-      · -- 0 < d'.high: prove span conserved and Φ d' + 1 ≤ Φ c'
-        have hd_pos : 0 < d'.high := by omega
-        have hstep_ok : d'.lower.length + bitlen d'.high = S ∧ Φ d' + 1 ≤ Φ c' := by
-          rw [step_eq_if, hout_eq] at hs
-          cases hoc : outCond c'.stateB c'.high
-          · -- Moving IN!
-            simp only [hoc, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs
-            subst hs; dsimp only at hd_pos ⊢
-            have hge2 : 2 ≤ c'.high := by omega
-            have hbl_div : bitlen (c'.high / 2) + 1 = bitlen c'.high := by
-              have := bitlen_two_mul_add (h := c'.high / 2) (b := c'.high % 2) (Nat.mod_lt _ (by norm_num)) (by omega)
-              rw [Nat.div_add_mod] at this; omega
-            refine ⟨by simp; omega, ?_⟩
-            simp only [Φ, hoc, Bool.false_eq_true, ↓reduceIte, List.length_cons]
-            by_cases hm : c'.high % 2 = 0
-            · have hz_dec := hZStrict_div2_even hpos hm
-              have hmul : (2 * S + 1) * hZStrict (c'.high / 2) + (2 * S + 1) = (2 * S + 1) * hZStrict c'.high := by rw [← hz_dec]; ring
-              have hle1 : bitlen (c'.high / 2) + S ≤ 2 * S := by omega
-              have hle2 : c'.lower.length + 1 + 1 ≤ 2 * S := by omega
-              split_ifs <;> omega
-            · have hodd : c'.high % 2 = 1 := by omega
-              have hz_eq := hZStrict_div2_odd hodd
-              rw [hz_eq]
-              have hbl_dpos : 1 ≤ bitlen (c'.high / 2) := by
-                cases hx : c'.high / 2 with | zero => omega | succ m => simp [bitlen]
-              split_ifs <;> omega
-          · -- Moving OUT!
-            obtain ⟨hev, hw1, hnext_out⟩ := hout_props c'.stateB c'.high hoc
-            simp only [hoc, ↓reduceIte, hev, hw1, Bool.toNat_true] at hs
-            cases hL : c'.lower with
-            | nil => rw [hL] at hs; simp [outward] at hs
-            | cons b L' =>
-              rw [hL] at hs; simp only [outward, Option.some.injEq] at hs
-              subst hs; dsimp only
-              have hbl_out : bitlen (2 * (2 * (c'.high / 2) + 1) + b.toNat) = bitlen c'.high + 1 := by
-                have hb1 := bitlen_two_mul_add (h := c'.high / 2) (b := 1) (by norm_num) (by omega)
-                have hb2 := bitlen_two_mul_add (h := 2 * (c'.high / 2) + 1) (b := b.toNat) (by cases b <;> decide) (by omega)
-                have hbh := bitlen_two_mul_add (h := c'.high / 2) (b := 0) (by norm_num) (by omega)
-                have h2 : 2 * (c'.high / 2) + 0 = c'.high := by omega
-                rw [h2] at hbh; omega
-              have hS_out : L'.length + bitlen (2 * (2 * (c'.high / 2) + 1) + b.toNat) = S := by
-                rw [hL] at hS; simp at hS; omega
-              refine ⟨hS_out, ?_⟩
-              have hz_out := hZStrict_out_even_write1 hpos hev b
-              simp only [Φ, hoc, ↓reduceIte]
-              rw [hL]
-              cases b with
-              | false =>
-                simp only [Bool.toNat_false, ↓reduceIte, Bool.false_eq_true] at hz_out ⊢
-                have hz0 : hZStrict (2 * (2 * (c'.high / 2) + 1) + 0) = hZStrict c'.high := by omega
-                rw [hz0, hnext_out]; simp only [↓reduceIte, List.length_cons]; omega
-              | true =>
-                simp only [Bool.toNat_true, ↓reduceIte] at hz_out hbl_out hS_out ⊢
-                have hmul : (2 * S + 1) * hZStrict (2 * (2 * (c'.high / 2) + 1) + 1) + (2 * S + 1) = (2 * S + 1) * hZStrict c'.high := by rw [← hz_out]; ring
-                have hle1 : bitlen (2 * (2 * (c'.high / 2) + 1) + 1) + S ≤ 2 * S := by omega
-                have hle2 : L'.length + 1 ≤ 2 * S := by omega
-                split_ifs <;> omega
-        dsimp only [Φ] at hstep_ok
-        rcases ih hstep_ok.1 hz with hle | ⟨t2, sb2, L2, k2, hk2, hL2, ht2, hr2⟩
-        · left; omega
-        · right; exact ⟨t2 + 1, sb2, L2, k2, by omega, hL2, by omega, hr2⟩
-
-lemma mechB_quad_le_bound {n k : ℕ} (hn : 7 ≤ n) (hk : k ≤ 6 * n * n + 15 * n + 15) :
-    k ≤ bound n := by
-  have hge : 6 * n * n + 15 * n + 15 ≤ 2 ^ (n + 2) - 3 := by
-    clear hk
-    induction n, hn using Nat.le_induction with
-    | base => norm_num
-    | succ m hm ih =>
-      have hlin : 12 * m + 21 ≤ 2 ^ (m + 2) := by
-        clear ih
-        induction m, hm using Nat.le_induction with
-        | base => norm_num
-        | succ u hu ihu =>
-          have h12 : 12 ≤ 2 ^ (u + 2) := by
-            have := Nat.pow_le_pow_right (by norm_num : 0 < 2) (show 4 ≤ u + 2 by omega); norm_num at this; omega
-          calc 12 * (u + 1) + 21 = (12 * u + 21) + 12 := by ring
-            _ ≤ 2 ^ (u + 2) + 2 ^ (u + 2) := Nat.add_le_add ihu h12
-            _ = 2 ^ (u + 1 + 2) := by ring
-      have h3 : 3 ≤ 2 ^ (m + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 0 < 2) (show 2 ≤ m + 2 by omega); norm_num at this; omega
-      have h1 : 6 * (m + 1) * (m + 1) + 15 * (m + 1) + 15 + 3 ≤ 2 ^ (m + 1 + 2) := by
-        calc 6 * (m + 1) * (m + 1) + 15 * (m + 1) + 15 + 3
-            = (6 * m * m + 15 * m + 15 + 3) + (12 * m + 21) := by ring
-          _ ≤ 2 ^ (m + 2) + 2 ^ (m + 2) := Nat.add_le_add (by omega) hlin
-          _ = 2 ^ (m + 1 + 2) := by ring
-      omega
-  unfold bound; split_ifs with h
-  · omega
-  · omega
-
-lemma mechB_quad12_le_bound {n k : ℕ} (hn : 8 ≤ n) (hk : k ≤ 12 * n * n + 25 * n + 25) :
-    k ≤ bound n := by
-  have hge : 12 * n * n + 25 * n + 25 ≤ 2 ^ (n + 2) - 3 := by
-    clear hk
-    induction n, hn using Nat.le_induction with
-    | base => norm_num
-    | succ m hm ih =>
-      have hlin : 24 * m + 37 ≤ 2 ^ (m + 2) := by
-        clear ih
-        induction m, hm using Nat.le_induction with
-        | base => norm_num
-        | succ u hu ihu =>
-          have h24 : 24 ≤ 2 ^ (u + 2) := by
-            have := Nat.pow_le_pow_right (by norm_num : 0 < 2) (show 5 ≤ u + 2 by omega); norm_num at this; omega
-          calc 24 * (u + 1) + 37 = (24 * u + 37) + 24 := by ring
-            _ ≤ 2 ^ (u + 2) + 2 ^ (u + 2) := Nat.add_le_add ihu h24
-            _ = 2 ^ (u + 1 + 2) := by ring
-      have h3 : 3 ≤ 2 ^ (m + 2) := by
-        have := Nat.pow_le_pow_right (by norm_num : 0 < 2) (show 2 ≤ m + 2 by omega); norm_num at this; omega
-      have h1 : 12 * (m + 1) * (m + 1) + 25 * (m + 1) + 25 + 3 ≤ 2 ^ (m + 1 + 2) := by
-        calc 12 * (m + 1) * (m + 1) + 25 * (m + 1) + 25 + 3
-            = (12 * m * m + 25 * m + 25 + 3) + (24 * m + 37) := by ring
-          _ ≤ 2 ^ (m + 2) + 2 ^ (m + 2) := Nat.add_le_add (by omega) hlin
-          _ = 2 ^ (m + 1 + 2) := by ring
-      omega
-  unfold bound; split_ifs with h
-  · omega
-  · omega
-
-lemma mechB_phase1_init {rule : ℕ} (outCond : Bool → ℕ → Bool)
-    (hout_eq : ∀ sb h, trOut rule sb (h % 2) = outCond sb h)
-    (hout_props : ∀ sb h, outCond sb h = true →
-      h % 2 = 0 ∧ trWrite rule sb 0 = true ∧
-      outCond (trStateB rule sb 0) (2 * (2 * (h / 2) + 1) + 0) = true)
-    {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs rule ⟨false, [], input⟩ k none) :
-    k ≤ 2 * n * n + n ∨
-    ∃ t sb L k', k = t + k' ∧ L.length ≤ n ∧ t ≤ 2 * n * n + n ∧ Runs rule ⟨sb, L, 0⟩ k' none := by
-  by_cases h0 : input = 0
-  · subst h0; right; exact ⟨0, false, [], k, by omega, by simp, by omega, hrun⟩
-  · set S := bitlen input
-    have hSn : S ≤ n := bitlen_le_of_lt_pow hf.2
-    have hSpos : 1 ≤ S := by cases input with | zero => omega | succ m => simp [S, bitlen]
-    have hpop : 1 ≤ popc input := by
-      clear hrun hSn hSpos S hf hn
-      induction input using Nat.strong_induction_on with
-      | h m ih =>
-        match m with
-        | 0 => omega
-        | u + 1 =>
-          rw [popc]
-          by_cases hm : (u + 1) % 2 = 1
-          · omega
-          · have hdp : 0 < (u + 1) / 2 := by omega
-            have := ih ((u + 1) / 2) (Nat.div_lt_self (by omega) (by norm_num)) (by omega)
-            omega
-    have hzle : hZStrict input ≤ S - 1 := by unfold hZStrict; omega
-    have hPhi : (2 * S + 1) * hZStrict input +
-        (if outCond false input then 0 + 1 else S + S) ≤ 2 * n * n + n := by
-      have h1 : (2 * S + 1) * hZStrict input ≤ (2 * S + 1) * (S - 1) := Nat.mul_le_mul_left _ hzle
-      have h2 : (2 * S + 1) * (S - 1) + 2 * S = 2 * S * S + S - 1 := by
-        obtain ⟨u, hu⟩ := Nat.exists_eq_succ_of_ne_zero (by omega : S ≠ 0)
-        rw [Nat.succ_eq_add_one] at hu; rw [hu]
-        have : (2 * (u + 1) + 1) * u + 2 * (u + 1) + 1 = 2 * (u + 1) * (u + 1) + (u + 1) := by ring
-        simp only [Nat.add_sub_cancel]; omega
-      have hS2 : 2 * S * S + S ≤ 2 * n * n + n := by nlinarith
-      split_ifs <;> omega
-    rcases mechB_phase1 outCond hout_eq hout_props S ⟨false, [], input⟩ k (by simp [S]) hrun with hle | ⟨t, sb, L, k', hk, hL, ht, hr⟩
-    · left; simp only [List.length_nil] at hle; exact hle.trans hPhi
-    · right; simp only [List.length_nil] at ht; exact ⟨t, sb, L, k', hk, by omega, ht.trans hPhi, hr⟩
-
-/-! ### Phase 2 (H = 0) for Rules 1507 and 3555 -/
-
-lemma alt_out_zeros {rule : ℕ}
-    (hA0s : trStateB rule false 0 = true) (hA0w : trWrite rule false 0 = true) (hA0o : trOut rule false 0 = true)
-    (hB0s : trStateB rule true 0 = false) (hB0w : trWrite rule true 0 = true) (hB0o : trOut rule true 0 = true) :
-    ∀ (r : ℕ) (sb : Bool) (L : List Bool) (q : ℕ), 0 < r →
-      Runs rule ⟨sb, List.replicate r false ++ L, 2 * q⟩ r
-        (some ⟨xor sb (decide (r % 2 = 1)), L, 2 ^ r * (2 * q) + (2 ^ (r + 1) - 2)⟩) := by
-  intro r
-  induction r with
-  | zero => intro _ _ _ h; omega
-  | succ k ih =>
-    intro sb L q _
-    have hstep : step rule ⟨sb, false :: (List.replicate k false ++ L), 2 * q⟩ =
-        some ⟨!sb, List.replicate k false ++ L, 2 * (2 * q + 1)⟩ := by
-      rw [step_eq_if]
-      have hm : (2 * q) % 2 = 0 := by omega
-      have hd : (2 * q) / 2 = q := by omega
-      cases sb <;> simp [hm, hd, hA0s, hA0w, hA0o, hB0s, hB0w, hB0o, outward]
-    cases k with
-    | zero =>
-      simp only [List.replicate_zero, List.nil_append] at hstep ⊢
-      have heq : 2 * (2 * q + 1) = 2 ^ 1 * (2 * q) + (2 ^ 2 - 2) := by omega
-      have hsb : xor sb (decide (1 % 2 = 1)) = !sb := by cases sb <;> decide
-      rw [heq, ← hsb] at hstep
-      exact hstep ▸ Runs.one _
-    | succ k' =>
-      have hrem := ih (!sb) L (2 * q + 1) (by omega)
-      have hpow : 1 ≤ 2 ^ (k' + 1) := Nat.one_le_pow (k' + 1) 2 (by norm_num)
-      have h1 : 2 ^ (k' + 2) = 2 * 2 ^ (k' + 1) := by ring
-      have h2 : 2 ^ (k' + 2 + 1) = 4 * 2 ^ (k' + 1) := by ring
-      have h3 : 2 ^ (k' + 1 + 1) = 2 * 2 ^ (k' + 1) := by ring
-      have heq : 2 ^ (k' + 1) * (2 * (2 * q + 1)) + (2 ^ (k' + 1 + 1) - 2) =
-          2 ^ (k' + 2) * (2 * q) + (2 ^ (k' + 2 + 1) - 2) := by
-        have hmul : 2 ^ (k' + 1) * (2 * (2 * q + 1)) = 2 ^ (k' + 2) * (2 * q) + 2 * 2 ^ (k' + 1) := by
-          rw [h1]; ring
-        omega
-      have hsb : xor (!sb) (decide ((k' + 1) % 2 = 1)) = xor sb (decide ((k' + 2) % 2 = 1)) := by
-        have hp : (k' + 1) % 2 = 0 ∨ (k' + 1) % 2 = 1 := by omega
-        rcases hp with hp | hp
-        · have hp2 : (k' + 2) % 2 = 1 := by omega
-          cases sb <;> simp [hp, hp2]
-        · have hp2 : (k' + 2) % 2 = 0 := by omega
-          cases sb <;> simp [hp, hp2]
-      rw [heq, hsb] at hrem
-      have hrep : false :: (List.replicate (k' + 1) false ++ L) = List.replicate (k' + 2) false ++ L := rfl
-      rw [hrep] at hstep
-      exact Runs.more hstep hrem
-
-def isTrap1507 : Config → Bool
-  | ⟨false, true :: true :: _, 0⟩ => true
-  | _ => false
-
-lemma trap1507_step10 (rest : List Bool) :
-    Runs 1507 ⟨false, true :: true :: rest, 0⟩ 10 (some ⟨false, true :: true :: true :: true :: rest, 0⟩) := by
-  have s1 : step 1507 ⟨false, true :: true :: rest, 0⟩ = some ⟨true, true :: rest, 3⟩ := by
-    exact step_out_cons_eq (rd := 0) (w := true) rfl rfl (by decide) (by decide) (by decide)
-  have s2 : step 1507 ⟨true, true :: rest, 3⟩ = some ⟨true, false :: true :: rest, 1⟩ := by
-    exact step_in_eq (rd := 1) rfl rfl (by decide) (by decide) (by decide)
-  have s3 : step 1507 ⟨true, false :: true :: rest, 1⟩ = some ⟨true, false :: false :: true :: rest, 0⟩ := by
-    exact step_in_eq (rd := 1) rfl rfl (by decide) (by decide) (by decide)
-  have s4 : step 1507 ⟨true, false :: false :: true :: rest, 0⟩ = some ⟨false, false :: true :: rest, 2⟩ := by
-    exact step_out_cons_eq (rd := 0) (w := true) rfl rfl (by decide) (by decide) (by decide)
-  have s5 : step 1507 ⟨false, false :: true :: rest, 2⟩ = some ⟨true, true :: rest, 6⟩ := by
-    exact step_out_cons_eq (rd := 0) (w := true) rfl rfl (by decide) (by decide) (by decide)
-  have s6 : step 1507 ⟨true, true :: rest, 6⟩ = some ⟨false, rest, 15⟩ := by
-    exact step_out_cons_eq (rd := 0) (w := true) rfl rfl (by decide) (by decide) (by decide)
-  have s7 : step 1507 ⟨false, rest, 15⟩ = some ⟨false, true :: rest, 7⟩ := by
-    exact step_in_eq (rd := 1) rfl rfl (by decide) (by decide) (by decide)
-  have s8 : step 1507 ⟨false, true :: rest, 7⟩ = some ⟨false, true :: true :: rest, 3⟩ := by
-    exact step_in_eq (rd := 1) rfl rfl (by decide) (by decide) (by decide)
-  have s9 : step 1507 ⟨false, true :: true :: rest, 3⟩ = some ⟨false, true :: true :: true :: rest, 1⟩ := by
-    exact step_in_eq (rd := 1) rfl rfl (by decide) (by decide) (by decide)
-  have s10 : step 1507 ⟨false, true :: true :: true :: rest, 1⟩ = some ⟨false, true :: true :: true :: true :: rest, 0⟩ := by
-    exact step_in_eq (rd := 1) rfl rfl (by decide) (by decide) (by decide)
-  exact Runs.more s1 (Runs.more s2 (Runs.more s3 (Runs.more s4 (Runs.more s5
-    (Runs.more s6 (Runs.more s7 (Runs.more s8 (Runs.more s9 (s10 ▸ Runs.one _)))))))))
-
-lemma trap1507_never : ∀ (k : ℕ) (rest : List Bool), ¬ Runs 1507 ⟨false, true :: true :: rest, 0⟩ k none := by
+lemma runs_none_decomp :
+    ∀ k : ℕ, ∀ {rule : ℕ} {s : Bool} {L : List Bool} {h : ℕ},
+      Runs rule ⟨s, L, h⟩ k none →
+        ∃ k₁ es eh, SubRun rule s h k₁ es eh ∧
+          ((L = [] ∧ k = k₁) ∨
+           (∃ bit L', L = bit :: L' ∧ ∃ k₂, k = k₁ + k₂ ∧
+             Runs rule ⟨es, L', 2 * eh + bit.toNat⟩ k₂ none)) := by
   intro k
   induction k using Nat.strong_induction_on with
   | h k ih =>
-    intro rest hrun
-    obtain ⟨k', hk', hr'⟩ := Runs.split (trap1507_step10 rest) hrun
-    exact ih k' (by omega) (true :: true :: rest) hr'
+    intro rule s L h hr
+    rcases hd : decodeStepFast rule s (Nat.testBit h 0) with ⟨ns, w, isOut⟩
+    cases isOut
+    · have hs : step rule ⟨s, L, h⟩ = some ⟨ns, w :: L, h / 2⟩ := by
+        rw [step_eq_decodeFast, hd]; rfl
+      obtain ⟨t, rfl, hrt⟩ := runs_of_step_some_none hs hr
+      obtain ⟨t₁, es₁, eh₁, hsub₁, htail₁⟩ := ih t (by omega) hrt
+      rcases htail₁ with ⟨hLw, _⟩ | ⟨bit, L', hLw, t₂, rfl, hrt₂⟩
+      · cases hLw
+      · injection hLw with hbw hLL; subst hbw; subst hLL
+        have ht1pos := subRun_pos hsub₁
+        obtain ⟨u₁, es₂, eh₂, hsub₂, htail₂⟩ := ih t₂ (by omega) hrt₂
+        refine ⟨1 + t₁ + u₁, es₂, eh₂, subRun_inF hd hsub₁ hsub₂, ?_⟩
+        rcases htail₂ with ⟨rfl, rfl⟩ | ⟨bit2, L2, rfl, u₂, rfl, hru₂⟩
+        · exact Or.inl ⟨rfl, by omega⟩
+        · exact Or.inr ⟨bit2, L2, rfl, u₂, by omega, hru₂⟩
+    · have hsub := subRun_outF hd
+      have hs : step rule ⟨s, L, h⟩ = outward ns (2 * (h / 2) + w.toNat) L := by
+        rw [step_eq_decodeFast, hd]; rfl
+      cases L with
+      | nil =>
+        have hk := (runs_of_step_none hs hr).1
+        exact ⟨1, ns, 2 * (h / 2) + w.toNat, hsub, Or.inl ⟨rfl, hk⟩⟩
+      | cons bit L' =>
+        obtain ⟨t, rfl, hrt⟩ := runs_of_step_some_none hs hr
+        exact ⟨1, ns, 2 * (h / 2) + w.toNat, hsub, Or.inr ⟨bit, L', rfl, t, by omega, hrt⟩⟩
 
-lemma trap1507_sound : ∀ c, isTrap1507 c = true → ∀ k, ¬ Runs 1507 c k none := by
-  intro c hc k hrun
-  match c with
-  | ⟨false, true :: true :: rest, 0⟩ => exact trap1507_never k rest hrun
+lemma runs_none_to_subRun {rule : ℕ} {s : Bool} {h k : ℕ}
+    (hr : Runs rule ⟨s, [], h⟩ k none) :
+    ∃ es eh, SubRun rule s h k es eh := by
+  obtain ⟨k₁, es, eh, hsub, htail⟩ := runs_none_decomp k hr
+  rcases htail with ⟨_, rfl⟩ | ⟨_, _, hnil, _⟩
+  · exact ⟨es, eh, hsub⟩
+  · cases hnil
 
-lemma phase2_1507 : ∀ (c : ℕ) (sb : Bool) (L : List Bool) (k : ℕ), c1 L = c →
-    Runs 1507 ⟨sb, L, 0⟩ k none →
-    k ≤ 2 * (c + 1) * (L.length + 1) + 2 * c * c + 5 := by
-  intro c
-  induction c with
-  | zero =>
-    intro sb L k hc hrun
-    rcases list_split_first_true L with ⟨hrep, _⟩ | ⟨_, _, _, hc1, _⟩
-    · rw [hrep] at hrun
-      cases hL : L.length with
-      | zero =>
-        rw [hL, List.replicate_zero] at hrun
-        have hs : step 1507 ⟨sb, [], 0⟩ = none := by
-          cases sb <;> exact step_concrete_out_nil rfl (by decide)
-        have := Runs.det_halt hrun (hs ▸ Runs.one _)
-        omega
-      | succ r' =>
-        rw [hL] at hrun
-        have hout := alt_out_zeros (rule := 1507) (by decide) (by decide) (by decide)
-          (by decide) (by decide) (by decide) (r' + 1) sb [] 0 (by omega)
-        simp only [List.append_nil, mul_zero, zero_add] at hout
-        have hev : (2 ^ (r' + 2) - 2) % 2 = 0 := by
-          have : 2 ^ (r' + 2) = 2 * 2 ^ (r' + 1) := by ring
-          have : 1 ≤ 2 ^ (r' + 1) := Nat.one_le_pow _ 2 (by norm_num)
-          omega
-        have hlast : step 1507 ⟨xor sb (decide ((r' + 1) % 2 = 1)), [], 2 ^ (r' + 2) - 2⟩ = none := by
-          cases xor sb (decide ((r' + 1) % 2 = 1)) <;> exact step_concrete_out_nil hev (by decide)
-        have := Runs.det_halt hrun (Runs.trans' hout (hlast ▸ Runs.one _))
-        omega
-    · omega
-  | succ c' ih =>
-    intro sb L k hc hrun
-    rcases list_split_first_true L with ⟨_, hc0⟩ | ⟨r, L', hrep, hc1, hlen⟩
-    · omega
-    · rw [hrep] at hrun
-      let sb' := xor sb (decide ((r + 1) % 2 = 1))
-      have hto : Runs 1507 ⟨sb, List.replicate r false ++ (true :: L'), 0⟩ (r + 1)
-          (some ⟨sb', L', 2 ^ (r + 2) - 1⟩) := by
-        cases r with
-        | zero =>
-          simp only [List.replicate_zero, List.nil_append, zero_add, Nat.reducePow, Nat.reduceSub]
-          have hsb : sb' = !sb := by simp only [sb']; cases sb <;> decide
-          rw [hsb]
-          cases sb with
-          | false => exact (step_out_cons_eq (rule := 1507) (sb := false) (nsb := true) (rd := 0) (w := true) (b := true) (L := L') (h := 0) rfl rfl (by decide) (by decide) (by decide)) ▸ Runs.one _
-          | true => exact (step_out_cons_eq (rule := 1507) (sb := true) (nsb := false) (rd := 0) (w := true) (b := true) (L := L') (h := 0) rfl rfl (by decide) (by decide) (by decide)) ▸ Runs.one _
-        | succ r' =>
-          have hout := alt_out_zeros (rule := 1507) (by decide) (by decide) (by decide)
-            (by decide) (by decide) (by decide) (r' + 1) sb (true :: L') 0 (by omega)
-          simp only [mul_zero, zero_add] at hout
-          have hpow : 1 ≤ 2 ^ (r' + 1) := Nat.one_le_pow _ 2 (by norm_num)
-          have h2 : 2 ^ (r' + 2) = 2 * 2 ^ (r' + 1) := by ring
-          have h4 : 2 ^ (r' + 3) = 4 * 2 ^ (r' + 1) := by ring
-          have hev : (2 ^ (r' + 2) - 2) % 2 = 0 := by omega
-          have hdiv : (2 ^ (r' + 2) - 2) / 2 = 2 ^ (r' + 1) - 1 := by omega
-          have hval : 2 * (2 * (2 ^ (r' + 1) - 1) + 1) + 1 = 2 ^ (r' + 3) - 1 := by omega
-          have hsb_flip : (!(xor sb (decide ((r' + 1) % 2 = 1)))) = sb' := by
-            simp only [sb']
-            have hp : (r' + 1) % 2 = 0 ∨ (r' + 1) % 2 = 1 := by omega
-            rcases hp with hp | hp
-            · have hp2 : (r' + 2) % 2 = 1 := by omega
-              cases sb <;> simp [hp, hp2]
-            · have hp2 : (r' + 2) % 2 = 0 := by omega
-              cases sb <;> simp [hp, hp2]
-          have hpop : step 1507 ⟨xor sb (decide ((r' + 1) % 2 = 1)), true :: L', 2 ^ (r' + 2) - 2⟩ =
-              some ⟨sb', L', 2 ^ (r' + 3) - 1⟩ := by
-            rw [← hsb_flip]
-            cases xor sb (decide ((r' + 1) % 2 = 1)) <;>
-              exact step_out_cons_eq (w := true) hev (by simp [hdiv, hval]) (by decide) (by decide) (by decide)
-          exact Runs.trans' hout (hpop ▸ Runs.one _)
-      obtain ⟨k1, hk1, hr1⟩ := Runs.split hto hrun
-      cases hsb' : sb' with
-      | false =>
-        rw [hsb'] at hr1
-        have hin := in_ones_run (rule := 1507) (st := false) (w := true)
-          (by decide) (by decide) (by decide) (r + 2) L' 0 (by omega)
-        simp only [mul_zero, zero_add] at hin
-        obtain ⟨k2, _, hr2⟩ := Runs.split hin hr1
-        have hrep2 : List.replicate (r + 2) true ++ L' = true :: true :: (List.replicate r true ++ L') := by
-          rw [List.replicate_succ, List.replicate_succ, List.cons_append, List.cons_append]
-        rw [hrep2] at hr2
-        exact False.elim (trap1507_never k2 (List.replicate r true ++ L') hr2)
-      | true =>
-        rw [hsb'] at hr1
-        have hin := in_ones_run (rule := 1507) (st := true) (w := false)
-          (by decide) (by decide) (by decide) (r + 2) L' 0 (by omega)
-        simp only [mul_zero, zero_add] at hin
-        obtain ⟨k2, hk2, hr2⟩ := Runs.split hin hr1
-        have hc_new : c1 (List.replicate (r + 2) false ++ L') = c' := by
-          have : c1 (List.replicate (r + 2) false ++ L') = c1 (List.replicate (r + 2) false) + c1 L' := by
-            simp [c1, List.count_append]
-          have hz : c1 (List.replicate (r + 2) false) = 0 := by simp [c1, List.count_replicate]
-          omega
-        have hih := ih true (List.replicate (r + 2) false ++ L') k2 hc_new hr2
-        simp only [List.length_append, List.length_replicate] at hih
-        nlinarith
+lemma subRun_invF {rule : ℕ} {s : Bool} {h k : ℕ} {es : Bool} {eh : ℕ}
+    (hr : SubRun rule s h k es eh) :
+    let (ns, w, isOut) := decodeStepFast rule s (Nat.testBit h 0)
+    if isOut then k = 1 ∧ es = ns ∧ eh = 2 * (h / 2) + w.toNat
+    else ∃ k₁ es₁ eh₁ k₂, k = 1 + k₁ + k₂ ∧
+      SubRun rule ns (h / 2) k₁ es₁ eh₁ ∧
+      SubRun rule es₁ (2 * eh₁ + w.toNat) k₂ es eh := by
+  rcases hd : decodeStepFast rule s (Nat.testBit h 0) with ⟨ns, w, isOut⟩
+  simp only []
+  cases isOut
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    have hs : step rule ⟨s, [], h⟩ = some ⟨ns, [w], h / 2⟩ := by
+      rw [step_eq_decodeFast, hd]; rfl
+    obtain ⟨t, hk, hrt⟩ := runs_of_step_some_none hs (hr [])
+    obtain ⟨k₁, es₁, eh₁, hsub₁, htail₁⟩ := runs_none_decomp t hrt
+    rcases htail₁ with ⟨hnil, _⟩ | ⟨bit, L', hcons, k₂, ht, hrt₂⟩
+    · cases hnil
+    · injection hcons with hbw hL'; subst hbw; subst hL'
+      obtain ⟨es₂, eh₂, hsub₂⟩ := runs_none_to_subRun hrt₂
+      have hcomb := subRun_inF hd hsub₁ hsub₂
+      obtain ⟨_, rfl, rfl⟩ := subRun_det hcomb hr
+      exact ⟨k₁, es₁, eh₁, k₂, by omega, hsub₁, hsub₂⟩
+  · simp only [↓reduceIte]
+    exact subRun_det hr (subRun_outF hd)
 
-lemma bound_1507 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 1507 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  by_cases hn6 : n ≤ 6
-  · exact checkSmall6_sound trap1507_sound (by decide) hn hn6 hf hrun
-  · rcases mechB_phase1_init (rule := 1507) (fun _ h => decide (h % 2 = 0))
-      (fun sb h => by cases sb <;> ((have : h % 2 = 0 ∨ h % 2 = 1 := by omega); rcases this with hm | hm <;> simp [hm] <;> decide))
-      (fun sb h hh => by
-        simp only [decide_eq_true_eq] at hh
-        refine ⟨hh, by cases sb <;> decide, by simp [Nat.mul_mod_right]⟩)
-      hn hf hrun with hle | ⟨t, sb, L, k', hk, hL, ht, hr⟩
-    · exact mechB_quad_le_bound (by omega) (by nlinarith)
-    · have hc : c1 L ≤ L.length := by have := c0_add_c1 L; omega
-      have hp2 := phase2_1507 (c1 L) sb L k' rfl hr
-      exact mechB_quad_le_bound (by omega) (by nlinarith)
+def evalSubFuel : ℕ → ℕ → Bool → ℕ → Option (ℕ × Bool × ℕ)
+  | 0, _, _, _ => none
+  | fuel + 1, rule, s, h =>
+    let (ns, w, isOut) := decodeStepFast rule s (Nat.testBit h 0)
+    if isOut then some (1, ns, 2 * (Nat.shiftRight h 1) + w.toNat)
+    else
+      match evalSubFuel fuel rule ns (Nat.shiftRight h 1) with
+      | none => none
+      | some (k₁, es₁, eh₁) =>
+        match evalSubFuel fuel rule es₁ (2 * eh₁ + w.toNat) with
+        | none => none
+        | some (k₂, es, eh) => some (1 + k₁ + k₂, es, eh)
 
-/-! ### Phase 2 (H = 0) for Rule 3555: A0=(B,1,O) A1=(B,1,I) B0=(A,1,O) B1=(B,0,I) -/
+lemma evalSubFuel_sound :
+    ∀ fuel rule s h k es eh,
+      evalSubFuel fuel rule s h = some (k, es, eh) → SubRun rule s h k es eh := by
+  intro fuel
+  induction fuel with
+  | zero => intros _ _ _ _ _ _ h; cases h
+  | succ f ih =>
+    intro rule s h k es eh hev
+    unfold evalSubFuel at hev
+    rcases hd : decodeStepFast rule s (Nat.testBit h 0) with ⟨ns, w, isOut⟩
+    simp only [hd, shiftRight_1] at hev
+    cases isOut
+    · simp only [Bool.false_eq_true, ↓reduceIte] at hev
+      rcases hev1 : evalSubFuel f rule ns (h / 2) with _ | ⟨k₁, es₁, eh₁⟩
+      · simp [hev1] at hev
+      · simp only [hev1] at hev
+        rcases hev2 : evalSubFuel f rule es₁ (2 * eh₁ + w.toNat) with _ | ⟨k₂, es₂, eh₂⟩
+        · simp [hev2] at hev
+        · simp only [hev2, Option.some.injEq, Prod.mk.injEq] at hev
+          obtain ⟨rfl, rfl, rfl⟩ := hev
+          exact subRun_inF hd (ih _ _ _ _ _ _ hev1) (ih _ _ _ _ _ _ hev2)
+    · simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hev
+      obtain ⟨rfl, rfl, rfl⟩ := hev
+      exact subRun_outF hd
 
-lemma bounce_3555 (sb0 : Bool) (r0 : ℕ) (L' : List Bool) :
-    Runs 3555 ⟨sb0, List.replicate r0 false ++ (true :: L'), 0⟩ (r0 + 1)
-      (some ⟨xor sb0 (decide ((r0 + 1) % 2 = 1)), L', 2 ^ (r0 + 2) - 1⟩) := by
-  cases r0 with
-  | zero =>
-    simp only [List.replicate_zero, List.nil_append, zero_add, Nat.reducePow, Nat.reduceSub]
-    have hsb : xor sb0 (decide True) = !sb0 := by cases sb0 <;> decide
-    rw [hsb]
-    cases sb0 with
-    | false => exact (step_out_cons_eq (rule := 3555) (sb := false) (nsb := true) (rd := 0) (w := true) (b := true) (L := L') (h := 0) rfl rfl (by decide) (by decide) (by decide)) ▸ Runs.one _
-    | true => exact (step_out_cons_eq (rule := 3555) (sb := true) (nsb := false) (rd := 0) (w := true) (b := true) (L := L') (h := 0) rfl rfl (by decide) (by decide) (by decide)) ▸ Runs.one _
-  | succ r' =>
-    have hout := alt_out_zeros (rule := 3555) (by decide) (by decide) (by decide)
-      (by decide) (by decide) (by decide) (r' + 1) sb0 (true :: L') 0 (by omega)
-    simp only [mul_zero, zero_add] at hout
-    have hpow : 1 ≤ 2 ^ (r' + 1) := Nat.one_le_pow _ 2 (by norm_num)
-    have h2 : 2 ^ (r' + 2) = 2 * 2 ^ (r' + 1) := by ring
-    have h4 : 2 ^ (r' + 3) = 4 * 2 ^ (r' + 1) := by ring
-    have hev : (2 ^ (r' + 2) - 2) % 2 = 0 := by omega
-    have hdiv : (2 ^ (r' + 2) - 2) / 2 = 2 ^ (r' + 1) - 1 := by omega
-    have hval : 2 * (2 * ((2 ^ (r' + 2) - 2) / 2) + 1) + 1 = 2 ^ (r' + 3) - 1 := by omega
-    have hsb_flip : (!(xor sb0 (decide ((r' + 1) % 2 = 1)))) = xor sb0 (decide ((r' + 2) % 2 = 1)) := by
-      have hp : (r' + 1) % 2 = 0 ∨ (r' + 1) % 2 = 1 := by omega
-      rcases hp with hp | hp
-      · have hp2 : (r' + 2) % 2 = 1 := by omega
-        cases sb0 <;> simp [hp, hp2]
-      · have hp2 : (r' + 2) % 2 = 0 := by omega
-        cases sb0 <;> simp [hp, hp2]
-    have hpop : step 3555 ⟨xor sb0 (decide ((r' + 1) % 2 = 1)), true :: L', 2 ^ (r' + 2) - 2⟩ =
-        some ⟨xor sb0 (decide ((r' + 2) % 2 = 1)), L', 2 ^ (r' + 3) - 1⟩ := by
-      rw [← hsb_flip]
-      cases xor sb0 (decide ((r' + 1) % 2 = 1)) <;>
-        exact step_out_cons_eq (w := true) hev (by simp [hval]) (by decide) (by decide) (by decide)
-    exact Runs.trans' hout (hpop ▸ Runs.one _)
+def bitlenAux : ℕ → ℕ → ℕ
+  | 0, _ => 0
+  | _ + 1, 0 => 0
+  | fuel + 1, n => bitlenAux fuel (Nat.shiftRight n 1) + 1
 
-lemma phase2_3555_B : ∀ (c : ℕ) (L : List Bool) (k : ℕ), c1 L = c →
-    Runs 3555 ⟨true, L, 0⟩ k none →
-    k ≤ 4 * (c + 1) * (L.length + 2) + 4 * c * c + 1 := by
-  intro c
-  induction c with
-  | zero =>
-    intro L k hc hrun
-    rcases list_split_first_true L with ⟨hrep, _⟩ | ⟨_, _, _, hc1, _⟩
-    · rw [hrep] at hrun
-      cases hL : L.length with
-      | zero =>
-        rw [hL, List.replicate_zero] at hrun
-        have := Runs.det_halt hrun ((step_concrete_out_nil (rule := 3555) (sb := true) (h := 0) rfl (by decide)) ▸ Runs.one _)
-        omega
-      | succ r' =>
-        rw [hL] at hrun
-        have hout := alt_out_zeros (rule := 3555) (by decide) (by decide) (by decide)
-          (by decide) (by decide) (by decide) (r' + 1) true [] 0 (by omega)
-        simp only [List.append_nil, mul_zero, zero_add] at hout
-        have hev : (2 ^ (r' + 2) - 2) % 2 = 0 := by
-          have : 2 ^ (r' + 2) = 2 * 2 ^ (r' + 1) := by ring
-          have : 1 ≤ 2 ^ (r' + 1) := Nat.one_le_pow _ 2 (by norm_num)
-          omega
-        have hlast : step 3555 ⟨xor true (decide ((r' + 1) % 2 = 1)), [], 2 ^ (r' + 2) - 2⟩ = none := by
-          cases xor true (decide ((r' + 1) % 2 = 1)) <;> exact step_concrete_out_nil hev (by decide)
-        have := Runs.det_halt hrun (Runs.trans' hout (hlast ▸ Runs.one _))
-        omega
-    · omega
-  | succ c' ih =>
-    intro L k hc hrun
-    rcases list_split_first_true L with ⟨_, hc0⟩ | ⟨r, L', hrep, hc1, hlen⟩
-    · omega
-    · rw [hrep] at hrun
-      obtain ⟨k1, hk1, hr1⟩ := Runs.split (bounce_3555 true r L') hrun
-      cases hsb : xor true (decide ((r + 1) % 2 = 1)) with
-      | true =>
-        rw [hsb] at hr1
-        have hin := in_ones_run (rule := 3555) (st := true) (w := false)
-          (by decide) (by decide) (by decide) (r + 2) L' 0 (by omega)
-        simp only [mul_zero, zero_add] at hin
-        obtain ⟨k2, hk2, hr2⟩ := Runs.split hin hr1
-        have hc_new : c1 (List.replicate (r + 2) false ++ L') = c' := by
-          have : c1 (List.replicate (r + 2) false ++ L') = c1 (List.replicate (r + 2) false) + c1 L' := by
-            simp [c1, List.count_append]
-          have hz : c1 (List.replicate (r + 2) false) = 0 := by simp [c1, List.count_replicate]
-          omega
-        have hih := ih (List.replicate (r + 2) false ++ L') k2 hc_new hr2
-        simp only [List.length_append, List.length_replicate] at hih
-        nlinarith
-      | false =>
-        rw [hsb] at hr1
-        have hpow : 1 ≤ 2 ^ (r + 1) := Nat.one_le_pow _ 2 (by norm_num)
-        have h2 : 2 ^ (r + 2) = 2 * 2 ^ (r + 1) := by ring
-        have sA1 : step 3555 ⟨false, L', 2 ^ (r + 2) - 1⟩ = some ⟨true, true :: L', 2 ^ (r + 1) - 1⟩ :=
-          step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-        have hin1 := in_ones_run (rule := 3555) (st := true) (w := false)
-          (by decide) (by decide) (by decide) (r + 1) (true :: L') 0 (by omega)
-        simp only [mul_zero, zero_add] at hin1
-        have hpar2 : xor true (decide ((r + 1 + 1) % 2 = 1)) = true := by
-          have hr1odd : (r + 1) % 2 = 1 := by
-            by_contra hne; have : (r + 1) % 2 = 0 := by omega
-            simp [this] at hsb
-          have : (r + 1 + 1) % 2 = 0 := by omega
-          simp [this]
-        have hb2 := bounce_3555 true (r + 1) L'
-        rw [hpar2] at hb2
-        have hin2 := in_ones_run (rule := 3555) (st := true) (w := false)
-          (by decide) (by decide) (by decide) (r + 3) L' 0 (by omega)
-        simp only [mul_zero, zero_add] at hin2
-        obtain ⟨k2, hk2, hr2⟩ := Runs.split (Runs.trans' (Runs.more sA1 hin1) (Runs.trans' hb2 hin2)) hr1
-        have hc_new : c1 (List.replicate (r + 3) false ++ L') = c' := by
-          have : c1 (List.replicate (r + 3) false ++ L') = c1 (List.replicate (r + 3) false) + c1 L' := by
-            simp [c1, List.count_append]
-          have hz : c1 (List.replicate (r + 3) false) = 0 := by simp [c1, List.count_replicate]
-          omega
-        have hih := ih (List.replicate (r + 3) false ++ L') k2 hc_new hr2
-        simp only [List.length_append, List.length_replicate] at hih
-        nlinarith
+def bitlen (n : ℕ) : ℕ := bitlenAux 16 n
 
-lemma phase2_3555 (sb : Bool) (L : List Bool) (k : ℕ) (hrun : Runs 3555 ⟨sb, L, 0⟩ k none) :
-    k ≤ 4 * (c1 L + 1) * (L.length + 3) + 4 * (c1 L) * (c1 L) + 2 * L.length + 6 := by
-  cases sb with
+def keyIdx4 (s : Bool) (r4 : ℕ) : ℕ := (if s then 4 else 0) + r4
+
+lemma keyIdx4_false (r4 : ℕ) : keyIdx4 false r4 = r4 := Nat.zero_add r4
+
+lemma keyIdx4_lt {s : Bool} {r4 : ℕ} (hr : r4 < 4) : keyIdx4 s r4 < 8 := by
+  interval_cases r4 <;> cases s <;> decide
+
+lemma keyIdx4_s {s : Bool} {r4 : ℕ} (hr : r4 < 4) : Nat.ble 4 (keyIdx4 s r4) = s := by
+  interval_cases r4 <;> cases s <;> decide
+
+lemma keyIdx4_r4 {s : Bool} {r4 : ℕ} (hr : r4 < 4) : Nat.land (keyIdx4 s r4) 3 = r4 := by
+  interval_cases r4 <;> cases s <;> decide
+
+def allRange : ℕ → (ℕ → Bool) → Bool
+  | 0, _ => true
+  | n + 1, f => allRange n f && f n
+
+lemma allRange_iff (n : ℕ) (f : ℕ → Bool) :
+    allRange n f = true ↔ ∀ i < n, f i = true := by
+  induction n with
+  | zero => simp [allRange]
+  | succ n ih =>
+    simp only [allRange, Bool.and_eq_true, ih]
+    constructor
+    · rintro ⟨h1, h2⟩ i hi
+      rcases Nat.lt_succ_iff_lt_or_eq.mp hi with hlt | rfl
+      · exact h1 i hlt
+      · exact h2
+    · intro h
+      exact ⟨fun i hi => h i (Nat.lt_succ_of_lt hi), h n (Nat.lt_succ_self n)⟩
+
+structure Arr8 (α : Type) where
+  (e0 e1 e2 e3 e4 e5 e6 e7 : α)
+
+def Arr8.get {α : Type} (a : Arr8 α) : ℕ → α
+  | 0 => a.e0 | 1 => a.e1 | 2 => a.e2 | 3 => a.e3
+  | 4 => a.e4 | 5 => a.e5 | 6 => a.e6 | _ => a.e7
+
+def buildArr8 {α : Type} (f : ℕ → α) : Arr8 α :=
+  ⟨f 0, f 1, f 2, f 3, f 4, f 5, f 6, f 7⟩
+
+lemma buildArr8_get {α : Type} (f : ℕ → α) {k : ℕ} (hk : k < 8) :
+    (buildArr8 f).get k = f k := by
+  interval_cases k <;> rfl
+
+lemma testBit_byte (r1 k eo : ℕ) (heo : eo < 8) :
+    Nat.testBit (Nat.land (Nat.shiftRight r1 (8 * k)) 0xff) eo =
+      Nat.testBit r1 (8 * k + eo) := by
+  change Nat.testBit ((r1 >>> (8 * k)) &&& 0xff) eo = Nat.testBit r1 (8 * k + eo)
+  rw [Nat.testBit_and, Nat.testBit_shiftRight]
+  have hff : Nat.testBit 0xff eo = true := by interval_cases eo <;> decide
+  rw [hff, Bool.and_true]
+
+lemma mask_subset_testBit {a b eo : ℕ}
+    (hsub : Nat.beq (Nat.land a b) a = true) (ha : Nat.testBit a eo = true) :
+    Nat.testBit b eo = true := by
+  have heq : a &&& b = a := Nat.eq_of_beq_eq_true hsub
+  have ht : Nat.testBit (a &&& b) eo = Nat.testBit a eo := congrArg (fun x => Nat.testBit x eo) heq
+  rw [Nat.testBit_and, ha, Bool.true_and] at ht
+  exact ht
+
+lemma mask_zero_testBit_false {a eo : ℕ} (hz : Nat.beq a 0 = true) :
+    Nat.testBit a eo = false := by
+  have heq : a = 0 := Nat.eq_of_beq_eq_true hz
+  subst heq; simp
+
+lemma low4_all_true {m : ℕ} (hm : Nat.beq (Nat.land m 0xf) 0xf = true) {r4 : ℕ} (hr : r4 < 4) :
+    Nat.testBit m r4 = true := by
+  have heq : m &&& 0xf = 0xf := Nat.eq_of_beq_eq_true hm
+  have ht : Nat.testBit (m &&& 0xf) r4 = Nat.testBit 0xf r4 := congrArg (fun x => Nat.testBit x r4) heq
+  rw [Nat.testBit_and] at ht
+  have hf : Nat.testBit 0xf r4 = true := by interval_cases r4 <;> decide
+  rw [hf] at ht
+  cases hm_b : Nat.testBit m r4 <;> simp_all
+
+lemma linear_lt_pow12 : ∀ j : ℕ, 8 * j + 116 ≤ 2 ^ (j + 12) := by
+  intro j
+  induction j with
+  | zero => decide
+  | succ j ih =>
+    rw [show j + 1 + 12 = (j + 12) + 1 by omega, Nat.pow_succ]; omega
+
+lemma quad_max_le_pow : ∀ j : ℕ, 4 * (j + 8) * (j + 8) + 40 * (j + 8) + 128 ≤ 2 ^ (j + 12) := by
+  intro j
+  induction j with
+  | zero => decide
+  | succ j ih =>
+    have hlin := linear_lt_pow12 j
+    have hexp : 4 * (j + 1 + 8) * (j + 1 + 8) + 40 * (j + 1 + 8) + 128 =
+        (4 * (j + 8) * (j + 8) + 40 * (j + 8) + 128) + (8 * j + 108) := by ring
+    rw [hexp, show j + 1 + 12 = (j + 12) + 1 by omega, Nat.pow_succ]; omega
+
+lemma poly_le_exp_bound {p q u m : ℕ}
+    (hp : p ≤ 4) (hq : q ≤ 40) (hu : u ≤ 125)
+    (h3 : p * 3 * 3 + q * 3 + u ≤ 125)
+    (h4 : p * 4 * 4 + q * 4 + u ≤ 253)
+    (h5 : p * 5 * 5 + q * 5 + u ≤ 509)
+    (h6 : p * 6 * 6 + q * 6 + u ≤ 1021)
+    (h7 : p * 7 * 7 + q * 7 + u ≤ 2045)
+    (hm : 3 ≤ m) :
+    p * m * m + q * m + u ≤ 2 ^ (m + 4) - 3 := by
+  by_cases hlt8 : m < 8
+  · interval_cases m <;> omega
+  · obtain ⟨j, rfl⟩ : ∃ j, m = j + 8 := ⟨m - 8, by omega⟩
+    have hdom := quad_max_le_pow j
+    have hle : p * (j + 8) * (j + 8) + q * (j + 8) + u + 3 ≤
+        4 * (j + 8) * (j + 8) + 40 * (j + 8) + 125 + 3 := by gcongr
+    have heq : j + 8 + 4 = j + 12 := by omega
+    rw [heq]; omega
+
+def checkAct0Cached (rule halt0 act0 act1 r1 : ℕ) (ev0 : Arr8 (Option (ℕ × Bool × ℕ))) : Bool :=
+  allRange 8 fun k =>
+    if !(Nat.testBit act0 k) then true
+    else
+      let s := Nat.ble 4 k
+      let r4 := Nat.land k 3
+      if Nat.testBit halt0 k then
+        match ev0.get k with | some _ => true | none => false
+      else
+        let (ns, w, isOut) := decodeStepFast rule s (Nat.testBit r4 0)
+        if isOut then false
+        else
+          let kSub := keyIdx4 ns (Nat.shiftRight r4 1)
+          Nat.testBit act0 kSub &&
+          (if !(Nat.testBit halt0 kSub) then true
+           else
+             match ev0.get kSub with
+             | none => false
+             | some (_, es1, eh1) =>
+               let q2 := 2 * (Nat.shiftRight eh1 2) + Nat.land (Nat.shiftRight eh1 1) 1
+               let r4_2 := 2 * (Nat.land eh1 1) + w.toNat
+               let k2 := keyIdx4 es1 r4_2
+               if Nat.beq q2 0 then Nat.testBit act0 k2 && !(Nat.testBit halt0 k2)
+               else Nat.testBit act1 k2 && Nat.beq (Nat.land (Nat.shiftRight r1 (8 * k2)) 0xff) 0)
+
+def decodePolyOne (sw : ℕ) : ℕ × ℕ × ℕ × ℕ × ℕ :=
+  if Nat.beq sw 0 then (1, 0, 0, 0, 1)
+  else
+    (Nat.land (Nat.shiftRight sw 1) 0xf,
+     Nat.land (Nat.shiftRight sw 5) 0x1f,
+     Nat.land (Nat.shiftRight sw 10) 0xf,
+     Nat.land (Nat.shiftRight sw 14) 0x7f,
+     Nat.land (Nat.shiftRight sw 21) 0xff)
+
+def unpackPolyAll (cert : ℕ) : Arr8 (ℕ × ℕ × ℕ × ℕ × ℕ) :=
+  let c0 := Nat.shiftRight cert 90
+  let c1 := Nat.shiftRight c0 29; let c2 := Nat.shiftRight c1 29; let c3 := Nat.shiftRight c2 29
+  let c4 := Nat.shiftRight c3 29; let c5 := Nat.shiftRight c4 29; let c6 := Nat.shiftRight c5 29; let c7 := Nat.shiftRight c6 29
+  ⟨decodePolyOne (Nat.land c0 0x1fffffff), decodePolyOne (Nat.land c1 0x1fffffff),
+   decodePolyOne (Nat.land c2 0x1fffffff), decodePolyOne (Nat.land c3 0x1fffffff),
+   decodePolyOne (Nat.land c4 0x1fffffff), decodePolyOne (Nat.land c5 0x1fffffff),
+   decodePolyOne (Nat.land c6 0x1fffffff), decodePolyOne (Nat.land c7 0x1fffffff)⟩
+
+def decodeExpOne (sw : ℕ) : ℕ × ℕ × ℕ × ℕ :=
+  (Nat.land sw 0x7f, Nat.land (Nat.shiftRight sw 7) 0xff, Nat.land (Nat.shiftRight sw 15) 0xff, Nat.land (Nat.shiftRight sw 23) 0x1ff)
+
+def unpackExpAll (cert : ℕ) : Arr8 (ℕ × ℕ × ℕ × ℕ) :=
+  let c0 := Nat.shiftRight cert 90
+  let c1 := Nat.shiftRight c0 32; let c2 := Nat.shiftRight c1 32; let c3 := Nat.shiftRight c2 32
+  let c4 := Nat.shiftRight c3 32; let c5 := Nat.shiftRight c4 32; let c6 := Nat.shiftRight c5 32; let c7 := Nat.shiftRight c6 32
+  ⟨decodeExpOne (Nat.land c0 0xffffffff), decodeExpOne (Nat.land c1 0xffffffff),
+   decodeExpOne (Nat.land c2 0xffffffff), decodeExpOne (Nat.land c3 0xffffffff),
+   decodeExpOne (Nat.land c4 0xffffffff), decodeExpOne (Nat.land c5 0xffffffff),
+   decodeExpOne (Nat.land c6 0xffffffff), decodeExpOne (Nat.land c7 0xffffffff)⟩
+
+def checkPoly (rule cert : ℕ) : Bool :=
+  let halt0 := Nat.land (Nat.shiftRight cert 2) 0xff
+  let act0 := Nat.land (Nat.shiftRight cert 10) 0xff
+  let act1 := Nat.land (Nat.shiftRight cert 18) 0xff
+  let r1 := Nat.land (Nat.shiftRight cert 26) 0xffffffffffffffff
+  let sl := unpackPolyAll cert
+  let ev0 := buildArr8 fun k =>
+    if Nat.testBit act0 k && Nat.testBit halt0 k then evalSubFuel 20 rule (Nat.ble 4 k) (Nat.land k 3)
+    else none
+  let W (k m : ℕ) : ℕ := let (a, b, _, _, _) := sl.get k; a * m + b
+  let T (k m : ℕ) : ℕ := let (_, _, p, q, u) := sl.get k; p * m * m + q * m + u
+  Nat.beq (Nat.land act0 0xf) 0xf && Nat.beq (Nat.land act1 0xf) 0xf &&
+  checkAct0Cached rule halt0 act0 act1 r1 ev0 &&
+  (allRange 8 fun k =>
+    if !(Nat.testBit act1 k) then true
+    else
+      let s := Nat.ble 4 k
+      let r4 := Nat.land k 3
+      let (ak, bk, pk, qk, uk) := sl.get k
+      let (ns, w, isOut) := decodeStepFast rule s (Nat.testBit r4 0)
+      let rkMask := Nat.land (Nat.shiftRight r1 (8 * k)) 0xff
+      if isOut then
+        let eo := keyIdx4 ns (2 * (Nat.shiftRight r4 1) + w.toNat)
+        Nat.testBit rkMask eo && Nat.ble 1 ak && Nat.ble 1 (pk + qk + uk)
+      else
+        (allRange 2 fun bit =>
+          let r4Sub := 2 * bit + Nat.shiftRight r4 1
+          let k1 := keyIdx4 ns r4Sub
+          Nat.testBit act0 k1 &&
+          (if !(Nat.testBit halt0 k1) then true
+           else
+             match ev0.get k1 with
+             | none => false
+             | some (t1, es1, eh1) =>
+               let q2 := 2 * (Nat.shiftRight eh1 2) + Nat.land (Nat.shiftRight eh1 1) 1
+               let r4_2 := 2 * (Nat.land eh1 1) + w.toNat
+               let k2 := keyIdx4 es1 r4_2
+               if Nat.beq q2 0 then
+                 Nat.testBit act0 k2 &&
+                 (if !(Nat.testBit halt0 k2) then true
+                  else
+                    match ev0.get k2 with
+                    | none => false
+                    | some (t2, es2, eh2) =>
+                      let eo := keyIdx4 es2 (Nat.land eh2 3)
+                      Nat.testBit rkMask eo && Nat.ble (Nat.shiftRight eh2 2 + 1) (Nat.shiftLeft 1 (W k 1)) && Nat.ble (1 + t1 + t2) (T k 1))
+               else
+                 let m2 := bitlen (Nat.shiftRight eh1 2) + 1
+                 let rk2Mask := Nat.land (Nat.shiftRight r1 (8 * k2)) 0xff
+                 Nat.ble (q2 + 1) (Nat.shiftLeft 1 m2) && Nat.testBit act1 k2 &&
+                 (if Nat.beq rk2Mask 0 then true
+                  else Nat.beq (Nat.land rk2Mask rkMask) rk2Mask && Nat.ble (W k2 m2) (W k 1) && Nat.ble (1 + t1 + T k2 m2) (T k 1)))) &&
+        (allRange 2 fun bit =>
+          let r4Sub := 2 * bit + Nat.shiftRight r4 1
+          let k1 := keyIdx4 ns r4Sub
+          let (a1, b1, p1, q1, u1) := sl.get k1
+          let rk1Mask := Nat.land (Nat.shiftRight r1 (8 * k1)) 0xff
+          Nat.testBit act1 k1 &&
+          (allRange 8 fun eo1 =>
+            if !(Nat.testBit rk1Mask eo1) then true
+            else
+              let es1 := Nat.ble 4 eo1
+              let ep4_1 := Nat.land eo1 3
+              let r4_2 := 2 * (Nat.land ep4_1 1) + w.toNat
+              let k2 := keyIdx4 es1 r4_2
+              let rk2Mask := Nat.land (Nat.shiftRight r1 (8 * k2)) 0xff
+              Nat.testBit act1 k2 &&
+              (if Nat.beq rk2Mask 0 then true
+               else
+                 let (a2, b2, p2, q2c, u2) := sl.get k2
+                 let c0 := a1 + b1 + 1
+                 let lp := p1 + p2 * a1 * a1
+                 let lq := (2 * p1 + q1) + 2 * p2 * a1 * c0 + q2c * a1
+                 let lr := 1 + (p1 + q1 + u1) + (p2 * c0 * c0 + q2c * c0 + u2)
+                 Nat.beq (Nat.land rk2Mask rkMask) rk2Mask &&
+                 Nat.ble (a2 * a1) ak &&
+                 Nat.ble (a2 * c0 + b2) (2 * ak + bk) &&
+                 Nat.ble lp pk &&
+                 Nat.ble lq (4 * pk + qk) &&
+                 Nat.ble lr (4 * pk + 2 * qk + uk))))) &&
+  (allRange 2 fun r4 =>
+    if !(Nat.testBit halt0 r4) then true
+    else match ev0.get r4 with | some (t0, _, _) => Nat.ble t0 17 | none => false) &&
+  (allRange 4 fun r4 =>
+    (if !(Nat.testBit halt0 r4) then true
+     else match ev0.get r4 with | some (t0, _, _) => Nat.ble t0 31 | none => false) &&
+    (if Nat.beq (Nat.land (Nat.shiftRight r1 (8 * r4)) 0xff) 0 then true
+     else
+       let (_, _, pk, qk, uk) := sl.get r4
+       Nat.ble (T r4 1) 49 && Nat.ble (T r4 2) 71 &&
+       Nat.ble pk 4 && Nat.ble qk 40 && Nat.ble uk 125 &&
+       Nat.ble (T r4 3) 125 && Nat.ble (T r4 4) 253 && Nat.ble (T r4 5) 509 &&
+       Nat.ble (T r4 6) 1021 && Nat.ble (T r4 7) 2045))
+
+def checkExp (rule cert : ℕ) : Bool :=
+  let halt0 := Nat.land (Nat.shiftRight cert 2) 0xff
+  let act0 := Nat.land (Nat.shiftRight cert 10) 0xff
+  let act1 := Nat.land (Nat.shiftRight cert 18) 0xff
+  let r1 := Nat.land (Nat.shiftRight cert 26) 0xffffffffffffffff
+  let sl := unpackExpAll cert
+  let ev0 := buildArr8 fun k =>
+    if Nat.testBit act0 k && Nat.testBit halt0 k then evalSubFuel 20 rule (Nat.ble 4 k) (Nat.land k 3)
+    else none
+  Nat.beq (Nat.land act0 0xf) 0xf && Nat.beq (Nat.land act1 0xf) 0xf &&
+  checkAct0Cached rule halt0 act0 act1 r1 ev0 &&
+  (allRange 8 fun k =>
+    if !(Nat.testBit act1 k) then true
+    else
+      let s := Nat.ble 4 k
+      let r4 := Nat.land k 3
+      let (t1k, t2k, ck, bbk) := sl.get k
+      let (ns, w, isOut) := decodeStepFast rule s (Nat.testBit r4 0)
+      let rkMask := Nat.land (Nat.shiftRight r1 (8 * k)) 0xff
+      (if !(Nat.beq rkMask 0) then Nat.ble 1 t1k && Nat.ble 1 t2k && Nat.ble 65 (ck + bbk) else true) &&
+      (if isOut then
+         let eo := keyIdx4 ns (2 * (Nat.shiftRight r4 1) + w.toNat)
+         Nat.testBit rkMask eo && Nat.ble 1 t1k && Nat.ble 1 t2k && Nat.ble 65 (ck + bbk)
+       else
+         (allRange 2 fun bit =>
+           let r4Sub := 2 * bit + Nat.shiftRight r4 1
+           let k1 := keyIdx4 ns r4Sub
+           Nat.testBit act0 k1 &&
+           (if !(Nat.testBit halt0 k1) then true
+            else
+              match ev0.get k1 with
+              | none => false
+              | some (t1v, es1, eh1) =>
+                let q2 := 2 * (Nat.shiftRight eh1 2) + Nat.land (Nat.shiftRight eh1 1) 1
+                let r4_2 := 2 * (Nat.land eh1 1) + w.toNat
+                let k2 := keyIdx4 es1 r4_2
+                if Nat.beq q2 0 then
+                  Nat.testBit act0 k2 &&
+                  (if !(Nat.testBit halt0 k2) then true
+                   else
+                     match ev0.get k2 with
+                     | none => false
+                     | some (t2v, es2, eh2) =>
+                       let eo := keyIdx4 es2 (Nat.land eh2 3)
+                       Nat.testBit rkMask eo && Nat.ble (Nat.shiftRight eh2 2 + 1) 2 && Nat.ble (1 + t1v + t2v) t1k)
+                else
+                  let m2 := bitlen (Nat.shiftRight eh1 2) + 1
+                  let rk2Mask := Nat.land (Nat.shiftRight r1 (8 * k2)) 0xff
+                  let (t1_2, _, _, _) := sl.get k2
+                  Nat.ble (q2 + 1) (Nat.shiftLeft 1 m2) && Nat.testBit act1 k2 &&
+                  (if Nat.beq rk2Mask 0 then true
+                   else Nat.beq (Nat.land rk2Mask rkMask) rk2Mask && Nat.ble m2 1 && Nat.ble (1 + t1v + t1_2) t1k))) &&
+         (allRange 2 fun bit =>
+           let r4Sub := 2 * bit + Nat.shiftRight r4 1
+           let k1 := keyIdx4 ns r4Sub
+           let (t1_1, t2_1, c1, bb1) := sl.get k1
+           let rk1Mask := Nat.land (Nat.shiftRight r1 (8 * k1)) 0xff
+           Nat.testBit act1 k1 &&
+           (allRange 8 fun eo1 =>
+             if !(Nat.testBit rk1Mask eo1) then true
+             else
+               let es1 := Nat.ble 4 eo1
+               let ep4_1 := Nat.land eo1 3
+               let r4_2 := 2 * (Nat.land ep4_1 1) + w.toNat
+               let k2 := keyIdx4 es1 r4_2
+               let (_, t2_2, c2, bb2) := sl.get k2
+               let rk2Mask := Nat.land (Nat.shiftRight r1 (8 * k2)) 0xff
+               Nat.testBit act1 k2 &&
+               (if Nat.beq rk2Mask 0 then true
+                else
+                  Nat.beq (Nat.land rk2Mask rkMask) rk2Mask &&
+                  Nat.ble (1 + t1_1 + t2_2) t2k &&
+                  Nat.ble (1 + t2_1 + c2 + bb2) (ck + bbk) &&
+                  Nat.ble (c1 + 2 * c2) (2 * ck) &&
+                  Nat.ble (c1 + 2 * c2 + 1 + bb1 + bb2) (2 * ck + bbk + 64)))))) &&
+  (allRange 2 fun r4 =>
+    if !(Nat.testBit halt0 r4) then true
+    else match ev0.get r4 with | some (t0, _, _) => Nat.ble t0 17 | none => false) &&
+  (allRange 4 fun r4 =>
+    (if !(Nat.testBit halt0 r4) then true
+     else match ev0.get r4 with | some (t0, _, _) => Nat.ble t0 31 | none => false) &&
+    (if Nat.beq (Nat.land (Nat.shiftRight r1 (8 * r4)) 0xff) 0 then true
+     else
+       let (t1k, t2k, ck, bbk) := sl.get r4
+       Nat.ble t1k 49 && Nat.ble t2k 71 && Nat.ble ck 128 && Nat.ble (ck + bbk) 189))
+
+lemma eh1_step_decomp (eh1 : ℕ) (w : Bool) :
+    2 * eh1 + w.toNat =
+      4 * (2 * (Nat.shiftRight eh1 2) + Nat.land (Nat.shiftRight eh1 1) 1) +
+      (2 * (Nat.land eh1 1) + w.toNat) ∧
+    2 * (Nat.land eh1 1) + w.toNat < 4 := by
+  rw [shiftRight_2, shiftRight_1, land_eq_mod_2, land_eq_mod_2]
+  have bw : w.toNat ≤ 1 := by cases w <;> decide
+  omega
+
+lemma h4_mod2 (q r4 : ℕ) : Nat.testBit (4 * q + r4) 0 = Nat.testBit r4 0 := by
+  rw [testBit_zero_eq, testBit_zero_eq]
+  have : (4 * q + r4) % 2 = r4 % 2 := by omega
+  rw [this]
+
+lemma h4_div2 (q r4 : ℕ) : (4 * q + r4) / 2 = 2 * q + Nat.shiftRight r4 1 := by
+  rw [shiftRight_1]; omega
+
+-- Shared m=0 soundness step extracted as a reusable lemma for both checkPoly and checkExp!
+lemma act0_inv_step
+    {rule halt0 act0 act1 r1 : ℕ}
+    {ev0 : Arr8 (Option (ℕ × Bool × ℕ))}
+    (hev0_def : ev0 = buildArr8 fun k =>
+      if Nat.testBit act0 k && Nat.testBit halt0 k then evalSubFuel 20 rule (Nat.ble 4 k) (Nat.land k 3)
+      else none)
+    (h_act0 : checkAct0Cached rule halt0 act0 act1 r1 ev0 = true)
+    {s : Bool} {r4 kSteps : ℕ} {es : Bool} {eh : ℕ}
+    (hr4 : r4 < 4)
+    (hsub : SubRun rule s r4 kSteps es eh)
+    (hact0_k : Nat.testBit act0 (keyIdx4 s r4) = true)
+    (ih0 : ∀ k' < kSteps, ∀ ns r4', r4' < 4 → ∀ es' eh',
+      SubRun rule ns r4' k' es' eh' → Nat.testBit act0 (keyIdx4 ns r4') = true →
+        Nat.testBit halt0 (keyIdx4 ns r4') = true ∧ evalSubFuel 20 rule ns r4' = some (k', es', eh'))
+    (ih1 : ∀ k' < kSteps, ∀ m' ≥ 1, ∀ ns q' r4', r4' < 4 → q' < 2 ^ m' → ∀ es' eh',
+      SubRun rule ns (4 * q' + r4') k' es' eh' → Nat.testBit act1 (keyIdx4 ns r4') = true →
+        Nat.testBit r1 (8 * keyIdx4 ns r4' + keyIdx4 es' (eh' % 4)) = true) :
+    Nat.testBit halt0 (keyIdx4 s r4) = true ∧
+    evalSubFuel 20 rule s r4 = some (kSteps, es, eh) := by
+  rw [checkAct0Cached, allRange_iff] at h_act0
+  have hk_lt : keyIdx4 s r4 < 8 := keyIdx4_lt hr4
+  have hk_s : Nat.ble 4 (keyIdx4 s r4) = s := keyIdx4_s hr4
+  have hk_r4 : Nat.land (keyIdx4 s r4) 3 = r4 := keyIdx4_r4 hr4
+  have hc0 := h_act0 (keyIdx4 s r4) hk_lt
+  dsimp only [] at hc0
+  rw [hact0_k] at hc0
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hk_s, hk_r4] at hc0
+  cases hh0 : Nat.testBit halt0 (keyIdx4 s r4) with
   | true =>
-    have := phase2_3555_B (c1 L) L k rfl hrun
-    nlinarith
+    rw [hh0] at hc0
+    simp only [↓reduceIte] at hc0
+    have hev_eq : ev0.get (keyIdx4 s r4) = evalSubFuel 20 rule s r4 := by
+      rw [hev0_def, buildArr8_get _ hk_lt]; simp [hact0_k, hh0, hk_s, hk_r4]
+    rw [hev_eq] at hc0
+    cases hev : evalSubFuel 20 rule s r4 with
+    | none => rw [hev] at hc0; cases hc0
+    | some val =>
+      rcases val with ⟨t0, es0, eh0⟩
+      obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub (evalSubFuel_sound 20 _ _ _ _ _ _ hev)
+      exact ⟨rfl, rfl⟩
   | false =>
-    rcases list_split_first_true L with ⟨hrep, _⟩ | ⟨r, L', hrep, hc1, hlen⟩
-    · rw [hrep] at hrun
-      cases hL : L.length with
-      | zero =>
-        rw [hL, List.replicate_zero] at hrun
-        have := Runs.det_halt hrun ((step_concrete_out_nil (rule := 3555) (sb := false) (h := 0) rfl (by decide)) ▸ Runs.one _)
-        omega
-      | succ r' =>
-        rw [hL] at hrun
-        have hout := alt_out_zeros (rule := 3555) (by decide) (by decide) (by decide)
-          (by decide) (by decide) (by decide) (r' + 1) false [] 0 (by omega)
-        simp only [List.append_nil, mul_zero, zero_add] at hout
-        have hev : (2 ^ (r' + 2) - 2) % 2 = 0 := by
-          have : 2 ^ (r' + 2) = 2 * 2 ^ (r' + 1) := by ring
-          have : 1 ≤ 2 ^ (r' + 1) := Nat.one_le_pow _ 2 (by norm_num)
+    rw [hh0] at hc0
+    simp only [Bool.false_eq_true, ↓reduceIte] at hc0
+    have hinv := subRun_invF hsub
+    rcases hd : decodeStepFast rule s (Nat.testBit r4 0) with ⟨ns, w, isOut⟩
+    rw [hd] at hc0 hinv
+    cases isOut
+    · simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hc0 hinv
+      rcases hc0 with ⟨hact0_sub, hc0_rest⟩
+      obtain ⟨k₁, es₁, eh₁, k₂, rfl, hsub₁, hsub₂⟩ := hinv
+      have hk1_pos := subRun_pos hsub₁
+      have hk2_pos := subRun_pos hsub₂
+      have hr4_div_lt : r4 / 2 < 4 := by omega
+      rw [shiftRight_1] at hact0_sub hc0_rest
+      obtain ⟨hhalt_sub, hev_sub⟩ := ih0 k₁ (by omega) ns (r4 / 2) hr4_div_lt es₁ eh₁ hsub₁ hact0_sub
+      rw [hhalt_sub] at hc0_rest
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hc0_rest
+      have hev_sub_get : ev0.get (keyIdx4 ns (r4 / 2)) = some (k₁, es₁, eh₁) := by
+        have hlt_sub : keyIdx4 ns (r4 / 2) < 8 := keyIdx4_lt hr4_div_lt
+        rw [hev0_def, buildArr8_get _ hlt_sub]
+        simp [hact0_sub, hhalt_sub, keyIdx4_s hr4_div_lt, keyIdx4_r4 hr4_div_lt, hev_sub]
+      rw [hev_sub_get] at hc0_rest
+      dsimp only [] at hc0_rest
+      obtain ⟨hdecomp2, hr4_2_lt⟩ := eh1_step_decomp eh₁ w
+      set q2 := 2 * Nat.shiftRight eh₁ 2 + Nat.land (Nat.shiftRight eh₁ 1) 1
+      set r4_2 := 2 * Nat.land eh₁ 1 + w.toNat
+      rw [hdecomp2] at hsub₂
+      by_cases hq2 : q2 = 0
+      · have hbq2 : Nat.beq q2 0 = true := beq_eq_decide q2 0 ▸ decide_eq_true hq2
+        rw [hbq2] at hc0_rest
+        simp only [↓reduceIte, Bool.and_eq_true] at hc0_rest
+        rw [hq2] at hsub₂
+        obtain ⟨hh2, _⟩ := ih0 k₂ (by omega) es₁ r4_2 hr4_2_lt es eh (by simpa using hsub₂) hc0_rest.1
+        rw [hh2] at hc0_rest; exact absurd hc0_rest.2 (by decide)
+      · have hbq2 : Nat.beq q2 0 = false := by rw [beq_eq_decide]; exact decide_eq_false hq2
+        rw [hbq2] at hc0_rest
+        simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hc0_rest
+        have hr1_hit := ih1 k₂ (by omega) (Nat.log2 q2 + 1) (by omega) es₁ q2 r4_2 hr4_2_lt
+          Nat.lt_log2_self es eh hsub₂ hc0_rest.1
+        have hzero := mask_zero_testBit_false (eo := keyIdx4 es (eh % 4)) hc0_rest.2
+        rw [testBit_byte _ _ _ (keyIdx4_lt (by omega)), hr1_hit] at hzero
+        cases hzero
+    · simp at hc0
+
+def WpolyVal (sl : Arr8 (ℕ × ℕ × ℕ × ℕ × ℕ)) (k m : ℕ) : ℕ :=
+  let (a, b, _, _, _) := sl.get k; a * m + b
+
+def TpolyVal (sl : Arr8 (ℕ × ℕ × ℕ × ℕ × ℕ)) (k m : ℕ) : ℕ :=
+  let (_, _, p, q, u) := sl.get k; p * m * m + q * m + u
+
+lemma checkPoly_inv {rule cert : ℕ} (hchk : checkPoly rule cert = true) :
+    let halt0 := Nat.land (Nat.shiftRight cert 2) 0xff
+    let act0 := Nat.land (Nat.shiftRight cert 10) 0xff
+    let act1 := Nat.land (Nat.shiftRight cert 18) 0xff
+    let r1 := Nat.land (Nat.shiftRight cert 26) 0xffffffffffffffff
+    let sl := unpackPolyAll cert
+    ∀ kSteps : ℕ, ∀ m : ℕ, ∀ s : Bool, ∀ q r4 : ℕ, r4 < 4 → q < 2 ^ m →
+      ∀ es : Bool, ∀ eh : ℕ, SubRun rule s (4 * q + r4) kSteps es eh →
+        (m = 0 → Nat.testBit act0 (keyIdx4 s r4) = true →
+          Nat.testBit halt0 (keyIdx4 s r4) = true ∧
+          evalSubFuel 20 rule s r4 = some (kSteps, es, eh)) ∧
+        (1 ≤ m → Nat.testBit act1 (keyIdx4 s r4) = true →
+          Nat.testBit r1 (8 * keyIdx4 s r4 + keyIdx4 es (eh % 4)) = true ∧
+          eh / 4 < 2 ^ WpolyVal sl (keyIdx4 s r4) m ∧
+          kSteps ≤ TpolyVal sl (keyIdx4 s r4) m) := by
+  unfold checkPoly at hchk
+  dsimp only [] at hchk ⊢
+  set halt0 := Nat.land (Nat.shiftRight cert 2) 0xff
+  set act0 := Nat.land (Nat.shiftRight cert 10) 0xff
+  set act1 := Nat.land (Nat.shiftRight cert 18) 0xff
+  set r1 := Nat.land (Nat.shiftRight cert 26) 0xffffffffffffffff
+  set sl := unpackPolyAll cert
+  set ev0 := buildArr8 fun k =>
+    if Nat.testBit act0 k && Nat.testBit halt0 k then evalSubFuel 20 rule (Nat.ble 4 k) (Nat.land k 3)
+    else none
+  set W := WpolyVal sl
+  set T := TpolyVal sl
+  simp only [Bool.and_eq_true] at hchk
+  rcases hchk with ⟨⟨⟨⟨⟨_, _⟩, h_act0⟩, h_act1⟩, _⟩, _⟩
+  rw [allRange_iff] at h_act1
+  intro kSteps
+  induction kSteps using Nat.strong_induction_on with
+  | h kSteps ih =>
+    intro m s q r4 hr4 hqm es eh hsub
+    have hk_lt : keyIdx4 s r4 < 8 := keyIdx4_lt hr4
+    have hk_s : Nat.ble 4 (keyIdx4 s r4) = s := keyIdx4_s hr4
+    have hk_r4 : Nat.land (keyIdx4 s r4) 3 = r4 := keyIdx4_r4 hr4
+    have heo_lt : keyIdx4 es (eh % 4) < 8 := keyIdx4_lt (by omega)
+    constructor
+    · intro hm0 hact0_k
+      subst hm0
+      have hq0 : q = 0 := by simpa using hqm
+      subst hq0
+      exact act0_inv_step rfl h_act0 hr4 (by simpa using hsub) hact0_k
+        (fun k' hk' ns r4' hr4' es' eh' hs' ha' =>
+          (ih k' hk' 0 ns 0 r4' hr4' (by decide) es' eh' (by simpa using hs')).1 rfl ha')
+        (fun k' hk' m' hm' ns q' r4' hr4' hq' es' eh' hs' ha' =>
+          ((ih k' hk' m' ns q' r4' hr4' hq' es' eh' hs').2 hm' ha').1)
+    · intro hm1 hact1_k
+      have hc1 := h_act1 (keyIdx4 s r4) hk_lt
+      rw [hact1_k] at hc1
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hk_s, hk_r4] at hc1
+      rcases hsl_k : sl.get (keyIdx4 s r4) with ⟨ak, bk, pk, qk, uk⟩
+      rw [hsl_k] at hc1
+      dsimp only [] at hc1
+      have hinv := subRun_invF hsub
+      rw [h4_mod2, h4_div2 q r4] at hinv
+      rcases hd : decodeStepFast rule s (Nat.testBit r4 0) with ⟨ns, w, isOut⟩
+      rw [hd] at hc1 hinv
+      cases isOut
+      · simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hc1 hinv
+        rcases hc1 with ⟨hc1_m1, hc1_m2⟩
+        rw [allRange_iff] at hc1_m1 hc1_m2
+        obtain ⟨k₁, es₁, eh₁, k₂, rfl, hsub₁, hsub₂⟩ := hinv
+        have hk1_pos := subRun_pos hsub₁
+        have hk2_pos := subRun_pos hsub₂
+        by_cases hm_eq1 : m = 1
+        · subst hm_eq1
+          have hq_lt2 : q < 2 := by simpa using hqm
+          have hc_bit := hc1_m1 q hq_lt2
+          simp only [Bool.and_eq_true] at hc_bit
+          rcases hc_bit with ⟨hact0_k1, hc_bit_rest⟩
+          set r4Sub := 2 * q + Nat.shiftRight r4 1
+          have hr4Sub_lt : r4Sub < 4 := by dsimp only [r4Sub]; rw [shiftRight_1]; omega
+          obtain ⟨hhalt_k1, hev_k1⟩ := (ih k₁ (by omega) 0 ns 0 r4Sub hr4Sub_lt (by decide) es₁ eh₁ (by simpa using hsub₁)).1 rfl hact0_k1
+          rw [hhalt_k1] at hc_bit_rest
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hc_bit_rest
+          have hev_k1_get : ev0.get (keyIdx4 ns r4Sub) = some (k₁, es₁, eh₁) := by
+            have hlt1 : keyIdx4 ns r4Sub < 8 := keyIdx4_lt hr4Sub_lt
+            rw [buildArr8_get _ hlt1]
+            simp [hact0_k1, hhalt_k1, keyIdx4_s hr4Sub_lt, keyIdx4_r4 hr4Sub_lt, hev_k1]
+          rw [hev_k1_get] at hc_bit_rest
+          dsimp only [] at hc_bit_rest
+          obtain ⟨hdecomp2, hr4_2_lt⟩ := eh1_step_decomp eh₁ w
+          set q2 := 2 * Nat.shiftRight eh₁ 2 + Nat.land (Nat.shiftRight eh₁ 1) 1
+          set r4_2 := 2 * Nat.land eh₁ 1 + w.toNat
+          rw [hdecomp2] at hsub₂
+          by_cases hq2 : q2 = 0
+          · have hbq2 : Nat.beq q2 0 = true := beq_eq_decide q2 0 ▸ decide_eq_true hq2
+            rw [hbq2] at hc_bit_rest
+            simp only [↓reduceIte, Bool.and_eq_true] at hc_bit_rest
+            rw [hq2] at hsub₂
+            obtain ⟨hhalt_k2, hev_k2⟩ := (ih k₂ (by omega) 0 es₁ 0 r4_2 hr4_2_lt (by decide) es eh (by simpa using hsub₂)).1 rfl hc_bit_rest.1
+            have hc2_rest := hc_bit_rest.2
+            rw [hhalt_k2] at hc2_rest
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hc2_rest
+            have hev_k2_get : ev0.get (keyIdx4 es₁ r4_2) = some (k₂, es, eh) := by
+              have hlt2 : keyIdx4 es₁ r4_2 < 8 := keyIdx4_lt hr4_2_lt
+              rw [buildArr8_get _ hlt2]
+              simp [hc_bit_rest.1, hhalt_k2, keyIdx4_s hr4_2_lt, keyIdx4_r4 hr4_2_lt, hev_k2]
+            rw [hev_k2_get] at hc2_rest
+            simp only [Bool.and_eq_true, Nat.ble_eq, shiftRight_2, shiftLeft_1, land_eq_mod_4] at hc2_rest
+            rcases hc2_rest with ⟨⟨hr1_ok, hw_ok⟩, ht_ok⟩
+            rw [testBit_byte _ _ _ heo_lt] at hr1_ok
+            have hwk1 : W (keyIdx4 s r4) 1 = ak * 1 + bk := by dsimp [W, WpolyVal]; rw [hsl_k]
+            have htk1 : T (keyIdx4 s r4) 1 = pk * 1 * 1 + qk * 1 + uk := by dsimp [T, TpolyVal]; rw [hsl_k]
+            rw [hwk1, htk1]
+            exact ⟨hr1_ok, by omega, by omega⟩
+          · have hbq2 : Nat.beq q2 0 = false := by rw [beq_eq_decide]; exact decide_eq_false hq2
+            rw [hbq2] at hc_bit_rest
+            simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Nat.ble_eq, shiftLeft_1] at hc_bit_rest
+            rcases hc_bit_rest with ⟨⟨hq2_lt, hact1_k2⟩, hc2_mask⟩
+            set m2 := bitlen (Nat.shiftRight eh₁ 2) + 1
+            obtain ⟨hr1_2, hw_2, ht_2⟩ := (ih k₂ (by omega) m2 es₁ q2 r4_2 hr4_2_lt (by omega) es eh hsub₂).2 (by omega) hact1_k2
+            set rk2Mask := Nat.land (Nat.shiftRight r1 (8 * keyIdx4 es₁ r4_2)) 0xff
+            cases hz2 : Nat.beq rk2Mask 0 with
+            | true =>
+              have hfalse := mask_zero_testBit_false (eo := keyIdx4 es (eh % 4)) hz2
+              rw [testBit_byte _ _ _ heo_lt, hr1_2] at hfalse; cases hfalse
+            | false =>
+              rw [hz2] at hc2_mask
+              simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Nat.ble_eq] at hc2_mask
+              rcases hc2_mask with ⟨⟨hsub_m, hw_le⟩, ht_le⟩
+              have hr1_2_byte : Nat.testBit rk2Mask (keyIdx4 es (eh % 4)) = true := by
+                rw [testBit_byte _ _ _ heo_lt]; exact hr1_2
+              have hr1_ok_byte := mask_subset_testBit hsub_m hr1_2_byte
+              rw [testBit_byte _ _ _ heo_lt] at hr1_ok_byte
+              have hwk1 : W (keyIdx4 s r4) 1 = ak * 1 + bk := by dsimp [W, WpolyVal]; rw [hsl_k]
+              have htk1 : T (keyIdx4 s r4) 1 = pk * 1 * 1 + qk * 1 + uk := by dsimp [T, TpolyVal]; rw [hsl_k]
+              change W (keyIdx4 es₁ r4_2) m2 ≤ ak * 1 + bk at hw_le
+              change 1 + k₁ + T (keyIdx4 es₁ r4_2) m2 ≤ pk * 1 * 1 + qk * 1 + uk at ht_le
+              rw [hwk1, htk1]
+              exact ⟨hr1_ok_byte, lt_of_lt_of_le hw_2 (Nat.pow_le_pow_right (by decide) hw_le), by omega⟩
+        · obtain ⟨d_m, rfl⟩ : ∃ d_m, m = d_m + 2 := ⟨m - 2, by omega⟩
+          have hq_div_lt : q / 2 < 2 ^ (d_m + 1) := by
+            rw [show d_m + 2 = (d_m + 1) + 1 by omega, Nat.pow_succ] at hqm; omega
+          have hq_mod_lt : q % 2 < 2 := by omega
+          set r4Sub := 2 * (q % 2) + Nat.shiftRight r4 1
+          have hr4Sub_lt : r4Sub < 4 := by dsimp only [r4Sub]; rw [shiftRight_1]; omega
+          have h1_eq : 2 * q + Nat.shiftRight r4 1 = 4 * (q / 2) + r4Sub := by dsimp only [r4Sub]; omega
+          rw [h1_eq] at hsub₁
+          have hc_bit := hc1_m2 (q % 2) hq_mod_lt
+          simp only [Bool.and_eq_true] at hc_bit
+          rcases hc_bit with ⟨hact1_k1, hc_eo1_all⟩
+          rw [allRange_iff] at hc_eo1_all
+          obtain ⟨hr1_1, hw_1, ht_1⟩ := (ih k₁ (by omega) (d_m + 1) ns (q / 2) r4Sub hr4Sub_lt hq_div_lt es₁ eh₁ hsub₁).2 (by omega) hact1_k1
+          set eo1 := keyIdx4 es₁ (eh₁ % 4)
+          have heo1_lt : eo1 < 8 := keyIdx4_lt (by omega)
+          have hc_eo1 := hc_eo1_all eo1 heo1_lt
+          have hrk1_true : Nat.testBit (Nat.land (Nat.shiftRight r1 (8 * keyIdx4 ns r4Sub)) 0xff) eo1 = true := by
+            rw [testBit_byte _ _ _ heo1_lt]; exact hr1_1
+          rw [hrk1_true] at hc_eo1
+          dsimp only [eo1] at hc_eo1
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+            keyIdx4_s (by omega : eh₁ % 4 < 4), keyIdx4_r4 (by omega : eh₁ % 4 < 4), Bool.and_eq_true] at hc_eo1
+          rcases hc_eo1 with ⟨hact1_k2, hc_eo2_rest⟩
+          obtain ⟨hdecomp2, hr4_2_lt⟩ := eh1_step_decomp eh₁ w
+          set q2 := 2 * Nat.shiftRight eh₁ 2 + Nat.land (Nat.shiftRight eh₁ 1) 1
+          have hr4_2_eq : 2 * Nat.land (eh₁ % 4) 1 + w.toNat = 2 * Nat.land eh₁ 1 + w.toNat := by
+            rw [land_eq_mod_2, land_eq_mod_2]; omega
+          rw [hr4_2_eq] at hact1_k2 hc_eo2_rest
+          set r4_2 := 2 * Nat.land eh₁ 1 + w.toNat
+          rw [hdecomp2] at hsub₂
+          set w1 := W (keyIdx4 ns r4Sub) (d_m + 1)
+          have hq2_lt : q2 < 2 ^ (w1 + 1) := by
+            dsimp only [q2]; rw [shiftRight_2, shiftRight_1, land_eq_mod_2, Nat.pow_succ]; omega
+          obtain ⟨hr1_2, hw_2, ht_2⟩ := (ih k₂ (by omega) (w1 + 1) es₁ q2 r4_2 hr4_2_lt hq2_lt es eh hsub₂).2 (by omega) hact1_k2
+          set rk2Mask := Nat.land (Nat.shiftRight r1 (8 * keyIdx4 es₁ r4_2)) 0xff
+          cases hz2 : Nat.beq rk2Mask 0 with
+          | true =>
+            have hfalse := mask_zero_testBit_false (eo := keyIdx4 es (eh % 4)) hz2
+            rw [testBit_byte _ _ _ heo_lt, hr1_2] at hfalse; cases hfalse
+          | false =>
+            rw [hz2] at hc_eo2_rest
+            simp only [Bool.false_eq_true, ↓reduceIte] at hc_eo2_rest
+            rcases hsl_1 : sl.get (keyIdx4 ns r4Sub) with ⟨a1, b1, p1, q1, u1⟩
+            rcases hsl_2 : sl.get (keyIdx4 es₁ r4_2) with ⟨a2, b2, p2, q2c, u2⟩
+            rw [hsl_1, hsl_2] at hc_eo2_rest
+            dsimp only [] at hc_eo2_rest
+            simp only [Bool.and_eq_true, Nat.ble_eq] at hc_eo2_rest
+            rcases hc_eo2_rest with ⟨⟨⟨⟨⟨hsub_m, hw_sl⟩, hw_cst⟩, ht_p⟩, ht_q⟩, ht_r⟩
+            have hr1_2_byte : Nat.testBit rk2Mask (keyIdx4 es (eh % 4)) = true := by
+              rw [testBit_byte _ _ _ heo_lt]; exact hr1_2
+            have hr1_ok_byte := mask_subset_testBit hsub_m hr1_2_byte
+            rw [testBit_byte _ _ _ heo_lt] at hr1_ok_byte
+            have hw1_eq : w1 = a1 * (d_m + 1) + b1 := by dsimp [w1, W, WpolyVal]; rw [hsl_1]
+            have hw2_eq : W (keyIdx4 es₁ r4_2) (w1 + 1) = a2 * (w1 + 1) + b2 := by dsimp [W, WpolyVal]; rw [hsl_2]
+            have hwk_eq : W (keyIdx4 s r4) (d_m + 2) = ak * (d_m + 2) + bk := by dsimp [W, WpolyVal]; rw [hsl_k]
+            have hw_dom : W (keyIdx4 es₁ r4_2) (w1 + 1) ≤ W (keyIdx4 s r4) (d_m + 2) := by
+              rw [hw2_eq, hw1_eq, hwk_eq]
+              have h_wd := Nat.mul_le_mul_right d_m hw_sl
+              have h_wl : a2 * (a1 * (d_m + 1) + b1 + 1) + b2 = (a2 * a1) * d_m + (a2 * (a1 + b1 + 1) + b2) := by ring
+              have h_wr : ak * (d_m + 2) + bk = ak * d_m + (2 * ak + bk) := by ring
+              omega
+            have ht1_eq : T (keyIdx4 ns r4Sub) (d_m + 1) = p1 * (d_m + 1) * (d_m + 1) + q1 * (d_m + 1) + u1 := by
+              dsimp [T, TpolyVal]; rw [hsl_1]
+            have ht2_eq : T (keyIdx4 es₁ r4_2) (w1 + 1) = p2 * (w1 + 1) * (w1 + 1) + q2c * (w1 + 1) + u2 := by
+              dsimp [T, TpolyVal]; rw [hsl_2]
+            have htk_eq : T (keyIdx4 s r4) (d_m + 2) = pk * (d_m + 2) * (d_m + 2) + qk * (d_m + 2) + uk := by
+              dsimp [T, TpolyVal]; rw [hsl_k]
+            have ht_dom : 1 + k₁ + k₂ ≤ T (keyIdx4 s r4) (d_m + 2) := by
+              rw [ht1_eq] at ht_1; rw [ht2_eq, hw1_eq] at ht_2; rw [htk_eq]
+              have h_d2 := Nat.mul_le_mul_right (d_m * d_m) ht_p
+              have h_d1 := Nat.mul_le_mul_right d_m ht_q
+              have h_tl : 1 + (p1 * (d_m + 1) * (d_m + 1) + q1 * (d_m + 1) + u1) +
+                  (p2 * (a1 * (d_m + 1) + b1 + 1) * (a1 * (d_m + 1) + b1 + 1) + q2c * (a1 * (d_m + 1) + b1 + 1) + u2) =
+                  (p1 + p2 * a1 * a1) * (d_m * d_m) + (2 * p1 + q1 + 2 * p2 * a1 * (a1 + b1 + 1) + q2c * a1) * d_m +
+                  (1 + (p1 + q1 + u1) + (p2 * (a1 + b1 + 1) * (a1 + b1 + 1) + q2c * (a1 + b1 + 1) + u2)) := by ring
+              have h_tr : pk * (d_m + 2) * (d_m + 2) + qk * (d_m + 2) + uk =
+                  pk * (d_m * d_m) + (4 * pk + qk) * d_m + (4 * pk + 2 * qk + uk) := by ring
+              omega
+            exact ⟨hr1_ok_byte, lt_of_lt_of_le hw_2 (Nat.pow_le_pow_right (by decide) hw_dom), ht_dom⟩
+      · simp only [↓reduceIte, Bool.and_eq_true, Nat.ble_eq] at hc1 hinv
+        rcases hc1 with ⟨⟨hr1_out, hak⟩, hpqu⟩
+        rcases hinv with ⟨rfl, rfl, rfl⟩
+        have bw : w.toNat ≤ 1 := by cases w <;> decide
+        have heh_mod : (2 * (2 * q + Nat.shiftRight r4 1) + w.toNat) % 4 =
+            2 * Nat.shiftRight r4 1 + w.toNat := by rw [shiftRight_1]; omega
+        have heh_div : (2 * (2 * q + Nat.shiftRight r4 1) + w.toNat) / 4 = q := by rw [shiftRight_1]; omega
+        rw [heh_mod, heh_div]
+        have heo_out_lt : keyIdx4 es (2 * Nat.shiftRight r4 1 + w.toNat) < 8 := by
+          apply keyIdx4_lt; rw [shiftRight_1]; omega
+        rw [testBit_byte _ _ _ heo_out_lt] at hr1_out
+        have hw_le : m ≤ W (keyIdx4 s r4) m := by
+          dsimp [W, WpolyVal]; rw [hsl_k]; dsimp only []
+          have := Nat.le_mul_of_pos_left m hak; omega
+        have ht_le : 1 ≤ T (keyIdx4 s r4) m := by
+          dsimp [T, TpolyVal]; rw [hsl_k]; dsimp only []
+          have := Nat.le_mul_of_pos_right pk hm1
+          have := Nat.le_mul_of_pos_right (pk * m) hm1
+          have := Nat.le_mul_of_pos_right qk hm1
           omega
-        have hlast : step 3555 ⟨xor false (decide ((r' + 1) % 2 = 1)), [], 2 ^ (r' + 2) - 2⟩ = none := by
-          cases xor false (decide ((r' + 1) % 2 = 1)) <;> exact step_concrete_out_nil hev (by decide)
-        have := Runs.det_halt hrun (Runs.trans' hout (hlast ▸ Runs.one _))
+        exact ⟨hr1_out, lt_of_lt_of_le hqm (Nat.pow_le_pow_right (by decide) hw_le), ht_le⟩
+
+lemma checkPoly_sound {rule cert n input k : ℕ}
+    (hchk : checkPoly rule cert = true)
+    (hn : 0 < n) (hinp : input < 2 ^ n)
+    (hrun : Runs rule ⟨false, [], input⟩ k none) :
+    k ≤ (if n < 5 then 2 * (n + 2) ^ 2 - 1 else 2 ^ (n + 2) - 3) := by
+  obtain ⟨es, eh, hsub⟩ := runs_none_to_subRun hrun
+  have hinv := checkPoly_inv hchk
+  unfold checkPoly at hchk
+  dsimp only [] at hchk hinv
+  set halt0 := Nat.land (Nat.shiftRight cert 2) 0xff
+  set act0 := Nat.land (Nat.shiftRight cert 10) 0xff
+  set act1 := Nat.land (Nat.shiftRight cert 18) 0xff
+  set r1 := Nat.land (Nat.shiftRight cert 26) 0xffffffffffffffff
+  set sl := unpackPolyAll cert
+  set ev0 := buildArr8 fun k =>
+    if Nat.testBit act0 k && Nat.testBit halt0 k then evalSubFuel 20 rule (Nat.ble 4 k) (Nat.land k 3)
+    else none
+  simp only [Bool.and_eq_true] at hchk
+  rcases hchk with ⟨⟨⟨⟨⟨h_a0f, h_a1f⟩, _⟩, _⟩, h_b1⟩, h_b2⟩
+  rw [allRange_iff] at h_b1 h_b2
+  by_cases hn1 : n = 1
+  · subst hn1
+    have hinp2 : input < 2 := by simpa using hinp
+    have hact0_i : Nat.testBit act0 (keyIdx4 false input) = true := by
+      rw [keyIdx4_false]; exact low4_all_true h_a0f (by omega)
+    obtain ⟨hh0, hev⟩ := (hinv k 0 false 0 input (by omega) (by decide) es eh (by simpa using hsub)).1 rfl hact0_i
+    rw [keyIdx4_false] at hh0 hact0_i
+    have hb1 := h_b1 input hinp2
+    rw [hh0] at hb1
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hb1
+    have hev_g : ev0.get input = some (k, es, eh) := by
+      rw [buildArr8_get _ (by omega : input < 8)]
+      have hb4 : Nat.ble 4 input = false := by interval_cases input <;> decide
+      have hl3 : Nat.land input 3 = input := by interval_cases input <;> decide
+      simp [hact0_i, hh0, hb4, hl3, hev]
+    rw [hev_g] at hb1
+    simp only [Nat.ble_eq] at hb1
+    norm_num; omega
+  · by_cases hn2 : n = 2
+    · subst hn2
+      have hinp4 : input < 4 := by simpa using hinp
+      have hact0_i : Nat.testBit act0 (keyIdx4 false input) = true := by
+        rw [keyIdx4_false]; exact low4_all_true h_a0f hinp4
+      obtain ⟨hh0, hev⟩ := (hinv k 0 false 0 input hinp4 (by decide) es eh (by simpa using hsub)).1 rfl hact0_i
+      rw [keyIdx4_false] at hh0 hact0_i
+      have hb2_pair := h_b2 input hinp4
+      simp only [Bool.and_eq_true] at hb2_pair
+      have hb2_0 := hb2_pair.1
+      rw [hh0] at hb2_0
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hb2_0
+      have hev_g : ev0.get input = some (k, es, eh) := by
+        rw [buildArr8_get _ (by omega : input < 8)]
+        have hb4 : Nat.ble 4 input = false := by interval_cases input <;> decide
+        have hl3 : Nat.land input 3 = input := by interval_cases input <;> decide
+        simp [hact0_i, hh0, hb4, hl3, hev]
+      rw [hev_g] at hb2_0
+      simp only [Nat.ble_eq] at hb2_0
+      norm_num; omega
+    · have hn3 : 3 ≤ n := by omega
+      set m := n - 2
+      have hm1 : 1 ≤ m := by omega
+      have hq_lt : input / 4 < 2 ^ m := by
+        have hpow : 2 ^ n = 4 * 2 ^ m := by rw [show n = m + 2 by omega, pow_add]; ring
         omega
-    · rw [hrep] at hrun
-      obtain ⟨k1, hk1, hr1⟩ := Runs.split (bounce_3555 false r L') hrun
-      cases hsb : xor false (decide ((r + 1) % 2 = 1)) with
+      have hr4_lt : input % 4 < 4 := by omega
+      have hinp_eq : 4 * (input / 4) + input % 4 = input := by omega
+      rw [← hinp_eq] at hsub
+      have hact1_i : Nat.testBit act1 (keyIdx4 false (input % 4)) = true := by
+        rw [keyIdx4_false]; exact low4_all_true h_a1f hr4_lt
+      obtain ⟨hr1_ok, _, ht_ok⟩ := (hinv k m false (input / 4) (input % 4) hr4_lt hq_lt es eh hsub).2 hm1 hact1_i
+      rw [keyIdx4_false] at hr1_ok ht_ok
+      have hb2_pair := h_b2 (input % 4) hr4_lt
+      simp only [Bool.and_eq_true] at hb2_pair
+      have hb2_r1 := hb2_pair.2
+      set r4 := input % 4
+      set rkMask := Nat.land (Nat.shiftRight r1 (8 * r4)) 0xff
+      cases hzf : Nat.beq rkMask 0 with
       | true =>
-        rw [hsb] at hr1
-        have hin := in_ones_run (rule := 3555) (st := true) (w := false)
-          (by decide) (by decide) (by decide) (r + 2) L' 0 (by omega)
-        simp only [mul_zero, zero_add] at hin
-        obtain ⟨k2, hk2, hr2⟩ := Runs.split hin hr1
-        have hc_new : c1 (List.replicate (r + 2) false ++ L') = c1 L' := by
-          simp [c1, List.count_append, List.count_replicate]
-        have hB := phase2_3555_B (c1 L') (List.replicate (r + 2) false ++ L') k2 hc_new hr2
-        simp only [List.length_append, List.length_replicate] at hB
-        nlinarith
+        have hfalse := mask_zero_testBit_false (eo := keyIdx4 es (eh % 4)) hzf
+        rw [testBit_byte _ _ _ (keyIdx4_lt (by omega)), hr1_ok] at hfalse; cases hfalse
       | false =>
-        rw [hsb] at hr1
-        have hpow : 1 ≤ 2 ^ (r + 1) := Nat.one_le_pow _ 2 (by norm_num)
-        have h2 : 2 ^ (r + 2) = 2 * 2 ^ (r + 1) := by ring
-        have sA1 : step 3555 ⟨false, L', 2 ^ (r + 2) - 1⟩ = some ⟨true, true :: L', 2 ^ (r + 1) - 1⟩ :=
-          step_in_eq (rd := 1) (by omega) (by omega) (by decide) (by decide) (by decide)
-        have hin1 := in_ones_run (rule := 3555) (st := true) (w := false)
-          (by decide) (by decide) (by decide) (r + 1) (true :: L') 0 (by omega)
-        simp only [mul_zero, zero_add] at hin1
-        obtain ⟨k2, hk2, hr2⟩ := Runs.split (Runs.more sA1 hin1) hr1
-        have hc_new : c1 (List.replicate (r + 1) false ++ (true :: L')) = c1 L := by
-          have : c1 (List.replicate (r + 1) false ++ (true :: L')) = c1 L' + 1 := by
-            simp [c1, List.count_append, List.count_replicate, List.count_cons_self]
+        rw [hzf] at hb2_r1
+        simp only [Bool.false_eq_true, ↓reduceIte] at hb2_r1
+        rcases hsl_r : sl.get r4 with ⟨ar, br, pr, qr, ur⟩
+        unfold TpolyVal at ht_ok
+        rw [hsl_r] at hb2_r1 ht_ok
+        dsimp only [] at ht_ok
+        simp only [Bool.and_eq_true, Nat.ble_eq] at hb2_r1
+        rcases hb2_r1 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨ht1, ht2⟩, hp⟩, hq⟩, hu⟩, ht3⟩, ht4⟩, ht5⟩, ht6⟩, ht7⟩
+        by_cases hnlt5 : n < 5
+        · simp only [hnlt5, ↓reduceIte]
+          have : n = 3 ∨ n = 4 := by omega
+          rcases this with rfl | rfl
+          · have hm_eq : m = 1 := rfl; rw [hm_eq] at ht_ok; norm_num; omega
+          · have hm_eq : m = 2 := rfl; rw [hm_eq] at ht_ok; norm_num; omega
+        · simp only [hnlt5, ↓reduceIte]
+          have hm3 : 3 ≤ m := by omega
+          have hexp := poly_le_exp_bound hp hq hu ht3 ht4 ht5 ht6 ht7 hm3
+          have hm4 : m + 4 = n + 2 := by omega
+          rw [hm4] at hexp
           omega
-        have hB := phase2_3555_B (c1 L) (List.replicate (r + 1) false ++ (true :: L')) k2 hc_new hr2
-        simp only [List.length_append, List.length_replicate, List.length_cons] at hB
-        nlinarith
 
-lemma bound_3555 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 3555 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  by_cases hn7 : n ≤ 7
-  · exact checkSmall7_sound (isTrap := fun _ => false) (fun _ h => by cases h) (by decide) hn hn7 hf hrun
-  · rcases mechB_phase1_init (rule := 3555) (fun _ h => decide (h % 2 = 0))
-      (fun sb h => by cases sb <;> ((have : h % 2 = 0 ∨ h % 2 = 1 := by omega); rcases this with hm | hm <;> simp [hm] <;> decide))
-      (fun sb h hh => by
-        simp only [decide_eq_true_eq] at hh
-        refine ⟨hh, by cases sb <;> decide, by simp [Nat.mul_mod_right]⟩)
-      hn hf hrun with hle | ⟨t, sb, L, k', hk, hL, ht, hr⟩
-    · exact mechB_quad12_le_bound (by omega) (by nlinarith)
-    · have hc : c1 L ≤ L.length := by have := c0_add_c1 L; omega
-      have hp2 := phase2_3555 sb L k' hr
-      exact mechB_quad12_le_bound (by omega) (by nlinarith)
+-- Now Soundness of checkExp!
+def TexpVal (sl : Arr8 (ℕ × ℕ × ℕ × ℕ)) (k m : ℕ) : ℕ :=
+  let (t1, t2, c, bb) := sl.get k
+  if m = 1 then t1
+  else if m = 2 then t2
+  else c * 2 ^ (m - 3) + bb - 64
 
-/-! ### Phase 2 (H = 0) for Rules 2183, 2246, 2439, 2242 -/
-
-lemma runs_swap_state {r1 r2 : ℕ}
-    (hswap : ∀ sb rd, rd < 2 →
-                      trStateB r2 (!sb) rd = !(trStateB r1 sb rd) ∧
-                      trWrite r2 (!sb) rd = trWrite r1 sb rd ∧
-                      trOut r2 (!sb) rd = trOut r1 sb rd) :
-    ∀ {c : Config} {k : ℕ},
-      Runs r2 ⟨!c.stateB, c.lower, c.high⟩ k none → Runs r1 c k none := by
-  intro c k hrun
-  generalize hc : (⟨!c.stateB, c.lower, c.high⟩ : Config) = c2 at hrun
-  generalize hz : (none : Option Config) = z at hrun
-  induction hrun generalizing c with
-  | one c' =>
-    subst hc
-    have hstep1 : step r1 c = none := by
-      rw [step_eq_if] at hz ⊢
-      obtain ⟨_, _, ho⟩ := hswap c.stateB (c.high % 2) (Nat.mod_lt _ (by norm_num))
-      simp only [ho] at hz
-      cases hoo : trOut r1 c.stateB (c.high % 2)
-      · rw [hoo] at hz; simp at hz
-      · rw [hoo] at hz; simp only [↓reduceIte] at hz ⊢
-        cases hL : c.lower with
-        | nil => rfl
-        | cons b L' => rw [hL] at hz; simp [outward] at hz
-    rw [← hz, ← hstep1]; exact Runs.one c
-  | more hs hr ih =>
-    rename_i c' d' t' _
-    subst hc
-    obtain ⟨hsb, hw, ho⟩ := hswap c.stateB (c.high % 2) (Nat.mod_lt _ (by norm_num))
-    have hstep1 : step r1 c = some ⟨!d'.stateB, d'.lower, d'.high⟩ := by
-      rw [step_eq_if] at hs ⊢
-      simp only [hsb, hw, ho] at hs
-      cases hoo : trOut r1 c.stateB (c.high % 2)
-      · rw [hoo] at hs; simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs ⊢
-        rw [← hs]; simp
-      · rw [hoo] at hs; simp only [↓reduceIte] at hs ⊢
-        cases hL : c.lower with
-        | nil => rw [hL] at hs; simp [outward] at hs
-        | cons b L' =>
-          rw [hL] at hs; simp only [outward, Option.some.injEq] at hs ⊢
-          rw [← hs]; simp
-    exact Runs.more hstep1 (ih (c := ⟨!d'.stateB, d'.lower, d'.high⟩) (by simp) hz)
-
-lemma alt_in_ones {rule : ℕ}
-    (hA1s : trStateB rule false 1 = true) (hA1w : trWrite rule false 1 = false) (hA1o : trOut rule false 1 = false)
-    (hB1s : trStateB rule true 1 = false) (hB1w : trWrite rule true 1 = false) (hB1o : trOut rule true 1 = false) :
-    ∀ (m : ℕ) (sb : Bool) (L : List Bool), 0 < m →
-      Runs rule ⟨sb, L, 2 ^ m - 1⟩ m
-        (some ⟨xor sb (decide (m % 2 = 1)), List.replicate m false ++ L, 0⟩) := by
-  intro m
-  induction m with
-  | zero => intro _ _ h; omega
-  | succ k ih =>
-    intro sb L _
-    have hpow : 1 ≤ 2 ^ k := Nat.one_le_pow k 2 (by norm_num)
-    have h2 : 2 ^ (k + 1) = 2 * 2 ^ k := by ring
-    have hodd : (2 ^ (k + 1) - 1) % 2 = 1 := by omega
-    have hdiv : (2 ^ (k + 1) - 1) / 2 = 2 ^ k - 1 := by omega
-    have hstep : step rule ⟨sb, L, 2 ^ (k + 1) - 1⟩ = some ⟨!sb, false :: L, 2 ^ k - 1⟩ := by
-      rw [step_eq_if]
-      cases sb <;> simp [hodd, hdiv, hA1s, hA1w, hA1o, hB1s, hB1w, hB1o]
-    cases k with
-    | zero =>
-      simp only [pow_zero, Nat.sub_self] at hstep ⊢
-      have hsb : xor sb (decide True) = !sb := by cases sb <;> decide
-      rw [hsb]; exact hstep ▸ Runs.one _
-    | succ k' =>
-      have hrem := ih (!sb) (false :: L) (by omega)
-      have hsb : xor (!sb) (decide ((k' + 1) % 2 = 1)) = xor sb (decide ((k' + 2) % 2 = 1)) := by
-        have hp : (k' + 1) % 2 = 0 ∨ (k' + 1) % 2 = 1 := by omega
-        rcases hp with hp | hp
-        · have hp2 : (k' + 2) % 2 = 1 := by omega
-          cases sb <;> simp [hp, hp2]
-        · have hp2 : (k' + 2) % 2 = 0 := by omega
-          cases sb <;> simp [hp, hp2]
-      rw [hsb, replicate_append_cons] at hrem
-      exact Runs.more hstep hrem
-
-def isTrap2183 : Config → Bool
-  | ⟨false, _, 0⟩ => true
-  | _ => false
-
-lemma trap2183_sound : ∀ c, isTrap2183 c = true → ∀ k, ¬ Runs 2183 c k none := by
-  intro c hc k hrun
-  match c with
-  | ⟨false, L, 0⟩ =>
-    exact Runs.never_halts (fun x => x.stateB = false ∧ x.high = 0)
-      (fun c ⟨hs, hz⟩ => by
-      have hst : step 2183 c = some ⟨false, true :: c.lower, 0⟩ := by
-        rw [step_eq_if, hs, hz]
-        have h1 : trOut 2183 false 0 = false := by decide
-        have h2 : trStateB 2183 false 0 = false := by decide
-        have h3 : trWrite 2183 false 0 = true := by decide
-        simp [h1, h2, h3]
-      exact ⟨_, hst, rfl, rfl⟩) ⟨rfl, rfl⟩ hrun
-
-lemma phase2_2183 : ∀ (c : ℕ) (sb : Bool) (L : List Bool) (k : ℕ), c1 L = c →
-    Runs 2183 ⟨sb, L, 0⟩ k none →
-    k ≤ 2 * (c + 1) * (L.length + 1) + 2 * c * c + 1 := by
-  intro c
-  induction c with
-  | zero =>
-    intro sb L k hc hrun
-    cases sb with
-    | false => exact False.elim (trap2183_sound ⟨false, L, 0⟩ rfl k hrun)
-    | true =>
-      rcases list_split_first_true L with ⟨hrep, _⟩ | ⟨_, _, _, hc1, _⟩
-      · rw [hrep] at hrun
-        cases hL : L.length with
-        | zero =>
-          rw [hL, List.replicate_zero] at hrun
-          have := Runs.det_halt hrun ((step_concrete_out_nil (rule := 2183) (sb := true) (h := 0) rfl (by decide)) ▸ Runs.one _)
-          omega
-        | succ r' =>
-          rw [hL] at hrun
-          have hout := b39_out_zeros (rule := 2183) (st := true) (by decide) (by decide) (by decide) (r' + 1) [] 0 (by omega)
-          simp only [List.append_nil, mul_zero, zero_add] at hout
-          have hev : (2 ^ (r' + 2) - 2) % 2 = 0 := by
-            have : 2 ^ (r' + 2) = 2 * 2 ^ (r' + 1) := by ring
-            have : 1 ≤ 2 ^ (r' + 1) := Nat.one_le_pow _ 2 (by norm_num)
+lemma checkExp_inv {rule cert : ℕ} (hchk : checkExp rule cert = true) :
+    let halt0 := Nat.land (Nat.shiftRight cert 2) 0xff
+    let act0 := Nat.land (Nat.shiftRight cert 10) 0xff
+    let act1 := Nat.land (Nat.shiftRight cert 18) 0xff
+    let r1 := Nat.land (Nat.shiftRight cert 26) 0xffffffffffffffff
+    let sl := unpackExpAll cert
+    ∀ kSteps : ℕ, ∀ m : ℕ, ∀ s : Bool, ∀ q r4 : ℕ, r4 < 4 → q < 2 ^ m →
+      ∀ es : Bool, ∀ eh : ℕ, SubRun rule s (4 * q + r4) kSteps es eh →
+        (m = 0 → Nat.testBit act0 (keyIdx4 s r4) = true →
+          Nat.testBit halt0 (keyIdx4 s r4) = true ∧
+          evalSubFuel 20 rule s r4 = some (kSteps, es, eh)) ∧
+        (1 ≤ m → Nat.testBit act1 (keyIdx4 s r4) = true →
+          Nat.testBit r1 (8 * keyIdx4 s r4 + keyIdx4 es (eh % 4)) = true ∧
+          eh / 4 < 2 ^ m ∧
+          kSteps ≤ TexpVal sl (keyIdx4 s r4) m) := by
+  unfold checkExp at hchk
+  dsimp only [] at hchk ⊢
+  set halt0 := Nat.land (Nat.shiftRight cert 2) 0xff
+  set act0 := Nat.land (Nat.shiftRight cert 10) 0xff
+  set act1 := Nat.land (Nat.shiftRight cert 18) 0xff
+  set r1 := Nat.land (Nat.shiftRight cert 26) 0xffffffffffffffff
+  set sl := unpackExpAll cert
+  set ev0 := buildArr8 fun k =>
+    if Nat.testBit act0 k && Nat.testBit halt0 k then evalSubFuel 20 rule (Nat.ble 4 k) (Nat.land k 3)
+    else none
+  simp only [Bool.and_eq_true] at hchk
+  rcases hchk with ⟨⟨⟨⟨⟨_, _⟩, h_act0⟩, h_act1⟩, _⟩, _⟩
+  rw [allRange_iff] at h_act1
+  -- Helper: any active key with a true bit in r1 has 65 <= ck + bbk
+  have h_pos_slot : ∀ k < 8, Nat.testBit act1 k = true →
+      ∀ eo < 8, Nat.testBit r1 (8 * k + eo) = true →
+        let (t1k, t2k, ck, bbk) := sl.get k
+        1 ≤ t1k ∧ 1 ≤ t2k ∧ 65 ≤ ck + bbk := by
+    intro k hk ha eo heo hr1_bit
+    have hc := h_act1 k hk
+    rw [ha] at hc
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hc
+    rcases hsl : sl.get k with ⟨t1k, t2k, ck, bbk⟩
+    rw [hsl] at hc
+    simp only [Bool.and_eq_true] at hc
+    have h_guard := hc.1
+    set rkMask := Nat.land (Nat.shiftRight r1 (8 * k)) 0xff
+    have hnz : Nat.beq rkMask 0 = false := by
+      cases hb : Nat.beq rkMask 0
+      · rfl
+      · have hz := mask_zero_testBit_false (eo := eo) hb
+        rw [testBit_byte _ _ _ heo, hr1_bit] at hz; cases hz
+    rw [hnz] at h_guard
+    simp only [Bool.not_false, ↓reduceIte, Bool.and_eq_true, Nat.ble_eq] at h_guard
+    exact ⟨h_guard.1.1, h_guard.1.2, h_guard.2⟩
+  intro kSteps
+  induction kSteps using Nat.strong_induction_on with
+  | h kSteps ih =>
+    intro m s q r4 hr4 hqm es eh hsub
+    have hk_lt : keyIdx4 s r4 < 8 := keyIdx4_lt hr4
+    have hk_s : Nat.ble 4 (keyIdx4 s r4) = s := keyIdx4_s hr4
+    have hk_r4 : Nat.land (keyIdx4 s r4) 3 = r4 := keyIdx4_r4 hr4
+    have heo_lt : keyIdx4 es (eh % 4) < 8 := keyIdx4_lt (by omega)
+    constructor
+    · intro hm0 hact0_k
+      subst hm0
+      have hq0 : q = 0 := by simpa using hqm
+      subst hq0
+      exact act0_inv_step rfl h_act0 hr4 (by simpa using hsub) hact0_k
+        (fun k' hk' ns r4' hr4' es' eh' hs' ha' =>
+          (ih k' hk' 0 ns 0 r4' hr4' (by decide) es' eh' (by simpa using hs')).1 rfl ha')
+        (fun k' hk' m' hm' ns q' r4' hr4' hq' es' eh' hs' ha' =>
+          ((ih k' hk' m' ns q' r4' hr4' hq' es' eh' hs').2 hm' ha').1)
+    · intro hm1 hact1_k
+      have hc1 := h_act1 (keyIdx4 s r4) hk_lt
+      rw [hact1_k] at hc1
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hk_s, hk_r4] at hc1
+      rcases hsl_k : sl.get (keyIdx4 s r4) with ⟨t1k, t2k, ck, bbk⟩
+      rw [hsl_k] at hc1
+      simp only [Bool.and_eq_true] at hc1
+      have hc1_body := hc1.2
+      have hinv := subRun_invF hsub
+      rw [h4_mod2, h4_div2 q r4] at hinv
+      rcases hd : decodeStepFast rule s (Nat.testBit r4 0) with ⟨ns, w, isOut⟩
+      rw [hd] at hc1_body hinv
+      cases isOut
+      · simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hc1_body hinv
+        rcases hc1_body with ⟨hc1_m1, hc1_m2⟩
+        rw [allRange_iff] at hc1_m1 hc1_m2
+        obtain ⟨k₁, es₁, eh₁, k₂, rfl, hsub₁, hsub₂⟩ := hinv
+        have hk1_pos := subRun_pos hsub₁
+        have hk2_pos := subRun_pos hsub₂
+        by_cases hm_eq1 : m = 1
+        · subst hm_eq1
+          have hq_lt2 : q < 2 := by simpa using hqm
+          have hc_bit := hc1_m1 q hq_lt2
+          simp only [Bool.and_eq_true] at hc_bit
+          rcases hc_bit with ⟨hact0_k1, hc_bit_rest⟩
+          set r4Sub := 2 * q + Nat.shiftRight r4 1
+          have hr4Sub_lt : r4Sub < 4 := by dsimp only [r4Sub]; rw [shiftRight_1]; omega
+          obtain ⟨hhalt_k1, hev_k1⟩ := (ih k₁ (by omega) 0 ns 0 r4Sub hr4Sub_lt (by decide) es₁ eh₁ (by simpa using hsub₁)).1 rfl hact0_k1
+          rw [hhalt_k1] at hc_bit_rest
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hc_bit_rest
+          have hev_k1_get : ev0.get (keyIdx4 ns r4Sub) = some (k₁, es₁, eh₁) := by
+            have hlt1 : keyIdx4 ns r4Sub < 8 := keyIdx4_lt hr4Sub_lt
+            rw [buildArr8_get _ hlt1]
+            simp [hact0_k1, hhalt_k1, keyIdx4_s hr4Sub_lt, keyIdx4_r4 hr4Sub_lt, hev_k1]
+          rw [hev_k1_get] at hc_bit_rest
+          dsimp only [] at hc_bit_rest
+          obtain ⟨hdecomp2, hr4_2_lt⟩ := eh1_step_decomp eh₁ w
+          set q2 := 2 * Nat.shiftRight eh₁ 2 + Nat.land (Nat.shiftRight eh₁ 1) 1
+          set r4_2 := 2 * Nat.land eh₁ 1 + w.toNat
+          rw [hdecomp2] at hsub₂
+          have htexp1 : TexpVal sl (keyIdx4 s r4) 1 = t1k := by unfold TexpVal; rw [hsl_k]; rfl
+          rw [htexp1]
+          by_cases hq2 : q2 = 0
+          · have hbq2 : Nat.beq q2 0 = true := beq_eq_decide q2 0 ▸ decide_eq_true hq2
+            rw [hbq2] at hc_bit_rest
+            simp only [↓reduceIte, Bool.and_eq_true] at hc_bit_rest
+            rw [hq2] at hsub₂
+            obtain ⟨hhalt_k2, hev_k2⟩ := (ih k₂ (by omega) 0 es₁ 0 r4_2 hr4_2_lt (by decide) es eh (by simpa using hsub₂)).1 rfl hc_bit_rest.1
+            have hc2_rest := hc_bit_rest.2
+            rw [hhalt_k2] at hc2_rest
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hc2_rest
+            have hev_k2_get : ev0.get (keyIdx4 es₁ r4_2) = some (k₂, es, eh) := by
+              have hlt2 : keyIdx4 es₁ r4_2 < 8 := keyIdx4_lt hr4_2_lt
+              rw [buildArr8_get _ hlt2]
+              simp [hc_bit_rest.1, hhalt_k2, keyIdx4_s hr4_2_lt, keyIdx4_r4 hr4_2_lt, hev_k2]
+            rw [hev_k2_get] at hc2_rest
+            simp only [Bool.and_eq_true, Nat.ble_eq, shiftRight_2, land_eq_mod_4] at hc2_rest
+            rcases hc2_rest with ⟨⟨hr1_ok, hw_ok⟩, ht_ok⟩
+            rw [testBit_byte _ _ _ heo_lt] at hr1_ok
+            exact ⟨hr1_ok, by omega, ht_ok⟩
+          · have hbq2 : Nat.beq q2 0 = false := by rw [beq_eq_decide]; exact decide_eq_false hq2
+            rw [hbq2] at hc_bit_rest
+            rcases hsl_2 : sl.get (keyIdx4 es₁ r4_2) with ⟨t1_2, t2_2, c2, bb2⟩
+            simp only [Bool.false_eq_true, ↓reduceIte, hsl_2, Bool.and_eq_true, Nat.ble_eq, shiftLeft_1] at hc_bit_rest
+            rcases hc_bit_rest with ⟨⟨hq2_lt, hact1_k2⟩, hc2_mask⟩
+            set m2 := bitlen (Nat.shiftRight eh₁ 2) + 1
+            obtain ⟨hr1_2, hw_2, ht_2⟩ := (ih k₂ (by omega) m2 es₁ q2 r4_2 hr4_2_lt (by omega) es eh hsub₂).2 (by omega) hact1_k2
+            set rk2Mask := Nat.land (Nat.shiftRight r1 (8 * keyIdx4 es₁ r4_2)) 0xff
+            cases hz2 : Nat.beq rk2Mask 0 with
+            | true =>
+              have hfalse := mask_zero_testBit_false (eo := keyIdx4 es (eh % 4)) hz2
+              rw [testBit_byte _ _ _ heo_lt, hr1_2] at hfalse; cases hfalse
+            | false =>
+              rw [hz2] at hc2_mask
+              simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Nat.ble_eq] at hc2_mask
+              rcases hc2_mask with ⟨⟨hsub_m, hm2_le1⟩, ht_le⟩
+              have hm2_eq1 : m2 = 1 := by omega
+              rw [hm2_eq1] at hw_2 ht_2
+              have htexp2 : TexpVal sl (keyIdx4 es₁ r4_2) 1 = t1_2 := by unfold TexpVal; rw [hsl_2]; rfl
+              rw [htexp2] at ht_2
+              have hr1_2_byte : Nat.testBit rk2Mask (keyIdx4 es (eh % 4)) = true := by
+                rw [testBit_byte _ _ _ heo_lt]; exact hr1_2
+              have hr1_ok_byte := mask_subset_testBit hsub_m hr1_2_byte
+              rw [testBit_byte _ _ _ heo_lt] at hr1_ok_byte
+              exact ⟨hr1_ok_byte, hw_2, by omega⟩
+        · obtain ⟨d_m, rfl⟩ : ∃ d_m, m = d_m + 2 := ⟨m - 2, by omega⟩
+          have hq_div_lt : q / 2 < 2 ^ (d_m + 1) := by
+            rw [show d_m + 2 = (d_m + 1) + 1 by omega, Nat.pow_succ] at hqm; omega
+          have hq_mod_lt : q % 2 < 2 := by omega
+          set r4Sub := 2 * (q % 2) + Nat.shiftRight r4 1
+          have hr4Sub_lt : r4Sub < 4 := by dsimp only [r4Sub]; rw [shiftRight_1]; omega
+          have h1_eq : 2 * q + Nat.shiftRight r4 1 = 4 * (q / 2) + r4Sub := by dsimp only [r4Sub]; omega
+          rw [h1_eq] at hsub₁
+          have hc_bit := hc1_m2 (q % 2) hq_mod_lt
+          rcases hsl_1 : sl.get (keyIdx4 ns r4Sub) with ⟨t1_1, t2_1, c1, bb1⟩
+          rw [hsl_1] at hc_bit
+          simp only [Bool.and_eq_true] at hc_bit
+          rcases hc_bit with ⟨hact1_k1, hc_eo1_all⟩
+          rw [allRange_iff] at hc_eo1_all
+          obtain ⟨hr1_1, hw_1, ht_1⟩ := (ih k₁ (by omega) (d_m + 1) ns (q / 2) r4Sub hr4Sub_lt hq_div_lt es₁ eh₁ hsub₁).2 (by omega) hact1_k1
+          set eo1 := keyIdx4 es₁ (eh₁ % 4)
+          have heo1_lt : eo1 < 8 := keyIdx4_lt (by omega)
+          have hc_eo1 := hc_eo1_all eo1 heo1_lt
+          have hrk1_true : Nat.testBit (Nat.land (Nat.shiftRight r1 (8 * keyIdx4 ns r4Sub)) 0xff) eo1 = true := by
+            rw [testBit_byte _ _ _ heo1_lt]; exact hr1_1
+          rw [hrk1_true] at hc_eo1
+          dsimp only [eo1] at hc_eo1
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+            keyIdx4_s (by omega : eh₁ % 4 < 4), keyIdx4_r4 (by omega : eh₁ % 4 < 4)] at hc_eo1
+          obtain ⟨hdecomp2, hr4_2_lt⟩ := eh1_step_decomp eh₁ w
+          set q2 := 2 * Nat.shiftRight eh₁ 2 + Nat.land (Nat.shiftRight eh₁ 1) 1
+          have hr4_2_eq : 2 * Nat.land (eh₁ % 4) 1 + w.toNat = 2 * Nat.land eh₁ 1 + w.toNat := by
+            rw [land_eq_mod_2, land_eq_mod_2]; omega
+          rw [hr4_2_eq] at hc_eo1
+          set r4_2 := 2 * Nat.land eh₁ 1 + w.toNat
+          rcases hsl_2 : sl.get (keyIdx4 es₁ r4_2) with ⟨t1_2, t2_2, c2, bb2⟩
+          rw [hsl_2] at hc_eo1
+          simp only [Bool.and_eq_true] at hc_eo1
+          rcases hc_eo1 with ⟨hact1_k2, hc_eo2_rest⟩
+          rw [hdecomp2] at hsub₂
+          have hq2_lt : q2 < 2 ^ (d_m + 2) := by
+            dsimp only [q2]; rw [shiftRight_2, shiftRight_1, land_eq_mod_2, show d_m + 2 = (d_m + 1) + 1 by omega, Nat.pow_succ]; omega
+          obtain ⟨hr1_2, hw_2, ht_2⟩ := (ih k₂ (by omega) (d_m + 2) es₁ q2 r4_2 hr4_2_lt hq2_lt es eh hsub₂).2 (by omega) hact1_k2
+          set rk2Mask := Nat.land (Nat.shiftRight r1 (8 * keyIdx4 es₁ r4_2)) 0xff
+          cases hz2 : Nat.beq rk2Mask 0 with
+          | true =>
+            have hfalse := mask_zero_testBit_false (eo := keyIdx4 es (eh % 4)) hz2
+            rw [testBit_byte _ _ _ heo_lt, hr1_2] at hfalse; cases hfalse
+          | false =>
+            rw [hz2] at hc_eo2_rest
+            simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Nat.ble_eq] at hc_eo2_rest
+            rcases hc_eo2_rest with ⟨⟨⟨⟨hsub_m, hm2_chk⟩, hm3_chk⟩, hsl_chk⟩, hx1_chk⟩
+            have hr1_2_byte : Nat.testBit rk2Mask (keyIdx4 es (eh % 4)) = true := by
+              rw [testBit_byte _ _ _ heo_lt]; exact hr1_2
+            have hr1_ok_byte := mask_subset_testBit hsub_m hr1_2_byte
+            rw [testBit_byte _ _ _ heo_lt] at hr1_ok_byte
+            -- Get 65 <= c + bb for k1, k2, k
+            have hp1 := h_pos_slot (keyIdx4 ns r4Sub) (keyIdx4_lt hr4Sub_lt) hact1_k1 eo1 heo1_lt hr1_1
+            rw [hsl_1] at hp1
+            have hp2 := h_pos_slot (keyIdx4 es₁ r4_2) (keyIdx4_lt hr4_2_lt) hact1_k2 (keyIdx4 es (eh % 4)) heo_lt hr1_2
+            rw [hsl_2] at hp2
+            have hpk := h_pos_slot (keyIdx4 s r4) hk_lt hact1_k (keyIdx4 es (eh % 4)) heo_lt hr1_ok_byte
+            rw [hsl_k] at hpk
+            refine ⟨hr1_ok_byte, hw_2, ?_⟩
+            rcases d_m with _ | _ | d_ge2
+            · -- d_m = 0 => m = 2
+              unfold TexpVal at ht_1 ht_2 ⊢
+              rw [hsl_1] at ht_1; rw [hsl_2] at ht_2; rw [hsl_k]
+              simp only [ ↓reduceIte, show ¬(2 = 1) by decide] at ht_1 ht_2 ⊢
+              omega
+            · -- d_m = 1 => m = 3
+              unfold TexpVal at ht_1 ht_2 ⊢
+              rw [hsl_1] at ht_1; rw [hsl_2] at ht_2; rw [hsl_k]
+              simp only [↓reduceIte, show ¬(2 = 1) by decide, show ¬(3 = 1) by decide, show ¬(3 = 2) by decide,
+                show 3 - 3 = 0 by rfl, pow_zero, mul_one] at ht_1 ht_2 ⊢
+              omega
+            · -- d_m = d_ge2 + 2 => m = d_ge2 + 4 >= 4
+              unfold TexpVal at ht_1 ht_2 ⊢
+              rw [hsl_1] at ht_1; rw [hsl_2] at ht_2; rw [hsl_k]
+              simp only [show ¬(d_ge2 + 3 = 1) by omega, show ¬(d_ge2 + 3 = 2) by omega,
+                show ¬(d_ge2 + 4 = 1) by omega, show ¬(d_ge2 + 4 = 2) by omega, ↓reduceIte,
+                show d_ge2 + 3 - 3 = d_ge2 by omega, show d_ge2 + 4 - 3 = d_ge2 + 1 by omega] at ht_1 ht_2 ⊢
+              set X := 2 ^ d_ge2
+              have hX1 : 1 ≤ X := Nat.one_le_pow d_ge2 2 (by decide)
+              have hpow_succ : 2 ^ (d_ge2 + 1) = 2 * X := by dsimp [X]; rw [Nat.pow_succ]; ring
+              rw [hpow_succ] at ht_2 ⊢
+              have hmul : (c1 + 2 * c2) * (X - 1) ≤ (2 * ck) * (X - 1) := Nat.mul_le_mul_right _ hsl_chk
+              have hmul2 : c1 * X + 2 * (c2 * X) + 2 * ck ≤ 2 * (ck * X) + c1 + 2 * c2 := by
+                have hX_sub : X - 1 + 1 = X := by omega
+                have h1 : (c1 + 2 * c2) * X = (c1 + 2 * c2) * (X - 1) + (c1 + 2 * c2) := by
+                  conv_lhs => rw [← hX_sub]
+                  ring
+                have h2 : (2 * ck) * X = (2 * ck) * (X - 1) + 2 * ck := by
+                  conv_lhs => rw [← hX_sub]
+                  ring
+                have h3 : c1 * X + 2 * (c2 * X) = (c1 + 2 * c2) * X := by ring
+                have h4 : 2 * (ck * X) = (2 * ck) * X := by ring
+                omega
+              have h_c2x : c2 * (2 * X) = 2 * (c2 * X) := by ring
+              have h_ckx : ck * (2 * X) = 2 * (ck * X) := by ring
+              omega
+      · simp only [↓reduceIte, Bool.and_eq_true, Nat.ble_eq] at hc1_body hinv
+        rcases hc1_body with ⟨⟨⟨hr1_out, ht1_ge⟩, ht2_ge⟩, hcb_ge⟩
+        rcases hinv with ⟨rfl, rfl, rfl⟩
+        have bw : w.toNat ≤ 1 := by cases w <;> decide
+        have heh_mod : (2 * (2 * q + Nat.shiftRight r4 1) + w.toNat) % 4 =
+            2 * Nat.shiftRight r4 1 + w.toNat := by rw [shiftRight_1]; omega
+        have heh_div : (2 * (2 * q + Nat.shiftRight r4 1) + w.toNat) / 4 = q := by rw [shiftRight_1]; omega
+        rw [heh_mod, heh_div]
+        have heo_out_lt : keyIdx4 es (2 * Nat.shiftRight r4 1 + w.toNat) < 8 := by
+          apply keyIdx4_lt; rw [shiftRight_1]; omega
+        rw [testBit_byte _ _ _ heo_out_lt] at hr1_out
+        refine ⟨hr1_out, hqm, ?_⟩
+        unfold TexpVal; rw [hsl_k]
+        by_cases hm_1 : m = 1
+        · simp [hm_1, ht1_ge]
+        · by_cases hm_2 : m = 2
+          · simp [hm_2, ht2_ge]
+          · simp only [hm_1, hm_2, ↓reduceIte]
+            have hX : 1 ≤ 2 ^ (m - 3) := Nat.one_le_pow _ 2 (by decide)
+            have hck_le : ck ≤ ck * 2 ^ (m - 3) := Nat.le_mul_of_pos_right ck hX
             omega
-          have hlast : step 2183 ⟨true, [], 2 ^ (r' + 2) - 2⟩ = none := step_concrete_out_nil hev (by decide)
-          have := Runs.det_halt hrun (Runs.trans' hout (hlast ▸ Runs.one _))
-          omega
-      · omega
-  | succ c' ih =>
-    intro sb L k hc hrun
-    cases sb with
-    | false => exact False.elim (trap2183_sound ⟨false, L, 0⟩ rfl k hrun)
-    | true =>
-      rcases list_split_first_true L with ⟨_, hc0⟩ | ⟨r, L', hrep, hc1, hlen⟩
-      · omega
-      · rw [hrep] at hrun
-        have hto : Runs 2183 ⟨true, List.replicate r false ++ (true :: L'), 0⟩ (r + 1)
-            (some ⟨true, L', 2 ^ (r + 2) - 1⟩) := by
-          cases r with
-          | zero =>
-            simp only [List.replicate_zero, List.nil_append, zero_add, Nat.reducePow, Nat.reduceSub]
-            have hstep_tmp : step 2183 ⟨true, true :: L', 0⟩ = some ⟨true, L', 3⟩ := step_out_cons_eq (rd := 0) (w := true) rfl rfl (by decide) (by decide) (by decide)
-            exact hstep_tmp ▸ Runs.one _
-          | succ r' =>
-            have hout := b39_out_zeros (rule := 2183) (st := true) (by decide) (by decide) (by decide) (r' + 1) (true :: L') 0 (by omega)
-            simp only [mul_zero, zero_add] at hout
-            have hpow : 1 ≤ 2 ^ (r' + 1) := Nat.one_le_pow _ 2 (by norm_num)
-            have h2 : 2 ^ (r' + 2) = 2 * 2 ^ (r' + 1) := by ring
-            have h4 : 2 ^ (r' + 3) = 4 * 2 ^ (r' + 1) := by ring
-            have hev : (2 ^ (r' + 2) - 2) % 2 = 0 := by omega
-            have hdiv : (2 ^ (r' + 2) - 2) / 2 = 2 ^ (r' + 1) - 1 := by omega
-            have hval : 2 * (2 * (2 ^ (r' + 1) - 1) + 1) + 1 = 2 ^ (r' + 3) - 1 := by omega
-            have hpop : step 2183 ⟨true, true :: L', 2 ^ (r' + 2) - 2⟩ = some ⟨true, L', 2 ^ (r' + 3) - 1⟩ := by
-              exact step_out_cons_eq (w := true) hev (by simp [hdiv, hval]) (by decide) (by decide) (by decide)
-            exact Runs.trans' hout (hpop ▸ Runs.one _)
-        have hin := alt_in_ones (rule := 2183) (by decide) (by decide) (by decide)
-          (by decide) (by decide) (by decide) (r + 2) true L' (by omega)
-        obtain ⟨k2, hk2, hr2⟩ := Runs.split (Runs.trans' hto hin) hrun
-        have hc_new : c1 (List.replicate (r + 2) false ++ L') = c' := by
-          have : c1 (List.replicate (r + 2) false ++ L') = c1 (List.replicate (r + 2) false) + c1 L' := by
-            simp [c1, List.count_append]
-          have hz : c1 (List.replicate (r + 2) false) = 0 := by simp [c1, List.count_replicate]
-          omega
-        have hih := ih _ (List.replicate (r + 2) false ++ L') k2 hc_new hr2
-        simp only [List.length_append, List.length_replicate] at hih
-        nlinarith
 
-lemma bound_2183 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 2183 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  by_cases hn6 : n ≤ 6
-  · exact checkSmall6_sound trap2183_sound (by decide) hn hn6 hf hrun
-  · rcases mechB_phase1_init (rule := 2183) (fun sb h => sb && decide (h % 2 = 0))
-      (fun sb h => by cases sb <;> ((have : h % 2 = 0 ∨ h % 2 = 1 := by omega); rcases this with hm | hm <;> simp [hm] <;> decide))
-      (fun sb h hh => by
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hh
-        obtain ⟨rfl, hm⟩ := hh
-        refine ⟨hm, by decide, by simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨by decide, by omega⟩⟩)
-      hn hf hrun with hle | ⟨t, sb, L, k', hk, hL, ht, hr⟩
-    · exact mechB_quad_le_bound (by omega) (by nlinarith)
-    · have hc : c1 L ≤ L.length := by have := c0_add_c1 L; omega
-      have hp2 := phase2_2183 (c1 L) sb L k' rfl hr
-      exact mechB_quad_le_bound (by omega) (by nlinarith)
-
-def isTrap2246 : Config → Bool
-  | ⟨true, _, 0⟩ => true
-  | _ => false
-
-lemma trap2246_sound : ∀ c, isTrap2246 c = true → ∀ k, ¬ Runs 2246 c k none := by
-  intro c hc k hrun
-  match c with
-  | ⟨true, L, 0⟩ =>
-    exact Runs.never_halts (fun x => x.stateB = true ∧ x.high = 0)
-      (fun c ⟨hs, hz⟩ => by
-      have hst : step 2246 c = some ⟨true, true :: c.lower, 0⟩ := by
-        rw [step_eq_if, hs, hz]
-        have h1 : trOut 2246 true 0 = false := by decide
-        have h2 : trStateB 2246 true 0 = true := by decide
-        have h3 : trWrite 2246 true 0 = true := by decide
-        simp [h1, h2, h3]
-      exact ⟨_, hst, rfl, rfl⟩) ⟨rfl, rfl⟩ hrun
-
-lemma swap_2183_2246 : ∀ sb rd, rd < 2 →
-    trStateB 2246 (!sb) rd = !(trStateB 2183 sb rd) ∧
-    trWrite 2246 (!sb) rd = trWrite 2183 sb rd ∧
-    trOut 2246 (!sb) rd = trOut 2183 sb rd := by
-  intro sb rd hrd
-  have hmod : rd = 0 ∨ rd = 1 := by omega
-  rcases hmod with rfl | rfl <;> cases sb <;> decide
-
-lemma bound_2246 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 2246 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  by_cases hn6 : n ≤ 6
-  · exact checkSmall6_sound trap2246_sound (by decide) hn hn6 hf hrun
-  · rcases mechB_phase1_init (rule := 2246) (fun sb h => !sb && decide (h % 2 = 0))
-      (fun sb h => by cases sb <;> ((have : h % 2 = 0 ∨ h % 2 = 1 := by omega); rcases this with hm | hm <;> simp [hm] <;> decide))
-      (fun sb h hh => by
-        simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hh
-        obtain ⟨rfl, hm⟩ := hh
-        refine ⟨hm, by decide, by simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq]; exact ⟨by decide, by omega⟩⟩)
-      hn hf hrun with hle | ⟨t, sb, L, k', hk, hL, ht, hr⟩
-    · exact mechB_quad_le_bound (by omega) (by nlinarith)
-    · have hr2183 : Runs 2183 ⟨!sb, L, 0⟩ k' none := by
-        have h1 : Runs 2246 ⟨!(!sb), L, 0⟩ k' none := by simpa using hr
-        exact runs_swap_state swap_2183_2246 h1
-      have hc : c1 L ≤ L.length := by have := c0_add_c1 L; omega
-      have hp2 := phase2_2183 (c1 L) (!sb) L k' rfl hr2183
-      exact mechB_quad_le_bound (by omega) (by nlinarith)
-
-lemma step4_2439_A0 (L : List Bool) :
-    Runs 2439 ⟨false, L, 0⟩ 4 (some ⟨true, false :: false :: L, 0⟩) := by
-  have s1 : step 2439 ⟨false, L, 0⟩ = some ⟨true, true :: L, 0⟩ :=
-    step_concrete_in (rd := 0) rfl (by decide) (by decide) (by decide)
-  have s2 : step 2439 ⟨true, true :: L, 0⟩ = some ⟨true, L, 3⟩ := by
-    exact step_out_cons_eq (rd := 0) (w := true) rfl rfl (by decide) (by decide) (by decide)
-  have s3 : step 2439 ⟨true, L, 3⟩ = some ⟨false, false :: L, 1⟩ :=
-    step_concrete_in (rd := 1) rfl (by decide) (by decide) (by decide)
-  have s4 : step 2439 ⟨false, false :: L, 1⟩ = some ⟨true, false :: false :: L, 0⟩ :=
-    step_concrete_in (rd := 1) rfl (by decide) (by decide) (by decide)
-  exact Runs.more s1 (Runs.more s2 (Runs.more s3 (s4 ▸ Runs.one _)))
-
-lemma phase2_2439_B : ∀ (c : ℕ) (L : List Bool) (k : ℕ), c1 L = c →
-    Runs 2439 ⟨true, L, 0⟩ k none →
-    k ≤ 4 * (c + 1) * (L.length + 3) + 6 * c * c + 1 := by
-  intro c
-  induction c with
-  | zero =>
-    intro L k hc hrun
-    rcases list_split_first_true L with ⟨hrep, _⟩ | ⟨_, _, _, hc1, _⟩
-    · rw [hrep] at hrun
-      cases hL : L.length with
-      | zero =>
-        rw [hL, List.replicate_zero] at hrun
-        have := Runs.det_halt hrun ((step_concrete_out_nil (rule := 2439) (sb := true) (h := 0) rfl (by decide)) ▸ Runs.one _)
+lemma checkExp_sound {rule cert n input k : ℕ}
+    (hchk : checkExp rule cert = true)
+    (hn : 0 < n) (hinp : input < 2 ^ n)
+    (hrun : Runs rule ⟨false, [], input⟩ k none) :
+    k ≤ (if n < 5 then 2 * (n + 2) ^ 2 - 1 else 2 ^ (n + 2) - 3) := by
+  obtain ⟨es, eh, hsub⟩ := runs_none_to_subRun hrun
+  have hinv := checkExp_inv hchk
+  unfold checkExp at hchk
+  dsimp only [] at hchk hinv
+  set halt0 := Nat.land (Nat.shiftRight cert 2) 0xff
+  set act0 := Nat.land (Nat.shiftRight cert 10) 0xff
+  set act1 := Nat.land (Nat.shiftRight cert 18) 0xff
+  set r1 := Nat.land (Nat.shiftRight cert 26) 0xffffffffffffffff
+  set sl := unpackExpAll cert
+  set ev0 := buildArr8 fun k =>
+    if Nat.testBit act0 k && Nat.testBit halt0 k then evalSubFuel 20 rule (Nat.ble 4 k) (Nat.land k 3)
+    else none
+  simp only [Bool.and_eq_true] at hchk
+  rcases hchk with ⟨⟨⟨⟨⟨h_a0f, h_a1f⟩, _⟩, h_act1⟩, h_b1⟩, h_b2⟩
+  rw [allRange_iff] at h_act1 h_b1 h_b2
+  by_cases hn1 : n = 1
+  · subst hn1
+    have hinp2 : input < 2 := by simpa using hinp
+    have hact0_i : Nat.testBit act0 (keyIdx4 false input) = true := by
+      rw [keyIdx4_false]; exact low4_all_true h_a0f (by omega)
+    obtain ⟨hh0, hev⟩ := (hinv k 0 false 0 input (by omega) (by decide) es eh (by simpa using hsub)).1 rfl hact0_i
+    rw [keyIdx4_false] at hh0 hact0_i
+    have hb1 := h_b1 input hinp2
+    rw [hh0] at hb1
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hb1
+    have hev_g : ev0.get input = some (k, es, eh) := by
+      rw [buildArr8_get _ (by omega : input < 8)]
+      have hb4 : Nat.ble 4 input = false := by interval_cases input <;> decide
+      have hl3 : Nat.land input 3 = input := by interval_cases input <;> decide
+      simp [hact0_i, hh0, hb4, hl3, hev]
+    rw [hev_g] at hb1
+    simp only [Nat.ble_eq] at hb1
+    norm_num; omega
+  · by_cases hn2 : n = 2
+    · subst hn2
+      have hinp4 : input < 4 := by simpa using hinp
+      have hact0_i : Nat.testBit act0 (keyIdx4 false input) = true := by
+        rw [keyIdx4_false]; exact low4_all_true h_a0f hinp4
+      obtain ⟨hh0, hev⟩ := (hinv k 0 false 0 input hinp4 (by decide) es eh (by simpa using hsub)).1 rfl hact0_i
+      rw [keyIdx4_false] at hh0 hact0_i
+      have hb2_pair := h_b2 input hinp4
+      simp only [Bool.and_eq_true] at hb2_pair
+      have hb2_0 := hb2_pair.1
+      rw [hh0] at hb2_0
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hb2_0
+      have hev_g : ev0.get input = some (k, es, eh) := by
+        rw [buildArr8_get _ (by omega : input < 8)]
+        have hb4 : Nat.ble 4 input = false := by interval_cases input <;> decide
+        have hl3 : Nat.land input 3 = input := by interval_cases input <;> decide
+        simp [hact0_i, hh0, hb4, hl3, hev]
+      rw [hev_g] at hb2_0
+      simp only [Nat.ble_eq] at hb2_0
+      norm_num; omega
+    · have hn3 : 3 ≤ n := by omega
+      set m := n - 2
+      have hm1 : 1 ≤ m := by omega
+      have hq_lt : input / 4 < 2 ^ m := by
+        have hpow : 2 ^ n = 4 * 2 ^ m := by rw [show n = m + 2 by omega, pow_add]; ring
         omega
-      | succ r' =>
-        rw [hL] at hrun
-        have hout := b39_out_zeros (rule := 2439) (st := true) (by decide) (by decide) (by decide) (r' + 1) [] 0 (by omega)
-        simp only [List.append_nil, mul_zero, zero_add] at hout
-        have hev : (2 ^ (r' + 2) - 2) % 2 = 0 := by
-          have : 2 ^ (r' + 2) = 2 * 2 ^ (r' + 1) := by ring
-          have : 1 ≤ 2 ^ (r' + 1) := Nat.one_le_pow _ 2 (by norm_num)
-          omega
-        have hlast : step 2439 ⟨true, [], 2 ^ (r' + 2) - 2⟩ = none := step_concrete_out_nil hev (by decide)
-        have := Runs.det_halt hrun (Runs.trans' hout (hlast ▸ Runs.one _))
-        omega
-    · omega
-  | succ c' ih =>
-    intro L k hc hrun
-    rcases list_split_first_true L with ⟨_, hc0⟩ | ⟨r, L', hrep, hc1, hlen⟩
-    · omega
-    · rw [hrep] at hrun
-      have hto : Runs 2439 ⟨true, List.replicate r false ++ (true :: L'), 0⟩ (r + 1)
-          (some ⟨true, L', 2 ^ (r + 2) - 1⟩) := by
-        cases r with
-        | zero =>
-          simp only [List.replicate_zero, List.nil_append, zero_add, Nat.reducePow, Nat.reduceSub]
-          have hstep_tmp : step 2439 ⟨true, true :: L', 0⟩ = some ⟨true, L', 3⟩ := step_out_cons_eq (rd := 0) (w := true) rfl rfl (by decide) (by decide) (by decide)
-          exact hstep_tmp ▸ Runs.one _
-        | succ r' =>
-          have hout := b39_out_zeros (rule := 2439) (st := true) (by decide) (by decide) (by decide) (r' + 1) (true :: L') 0 (by omega)
-          simp only [mul_zero, zero_add] at hout
-          have hpow : 1 ≤ 2 ^ (r' + 1) := Nat.one_le_pow _ 2 (by norm_num)
-          have h2 : 2 ^ (r' + 2) = 2 * 2 ^ (r' + 1) := by ring
-          have h4 : 2 ^ (r' + 3) = 4 * 2 ^ (r' + 1) := by ring
-          have hev : (2 ^ (r' + 2) - 2) % 2 = 0 := by omega
-          have hdiv : (2 ^ (r' + 2) - 2) / 2 = 2 ^ (r' + 1) - 1 := by omega
-          have hval : 2 * (2 * (2 ^ (r' + 1) - 1) + 1) + 1 = 2 ^ (r' + 3) - 1 := by omega
-          have hpop : step 2439 ⟨true, true :: L', 2 ^ (r' + 2) - 2⟩ = some ⟨true, L', 2 ^ (r' + 3) - 1⟩ := by
-            exact step_out_cons_eq (w := true) hev (by simp [hdiv, hval]) (by decide) (by decide) (by decide)
-          exact Runs.trans' hout (hpop ▸ Runs.one _)
-      have hin := alt_in_ones (rule := 2439) (by decide) (by decide) (by decide)
-        (by decide) (by decide) (by decide) (r + 2) true L' (by omega)
-      obtain ⟨k2, hk2, hr2⟩ := Runs.split (Runs.trans' hto hin) hrun
-      cases hsb : xor true (decide ((r + 2) % 2 = 1)) with
+      have hr4_lt : input % 4 < 4 := by omega
+      have hinp_eq : 4 * (input / 4) + input % 4 = input := by omega
+      rw [← hinp_eq] at hsub
+      have hact1_i : Nat.testBit act1 (keyIdx4 false (input % 4)) = true := by
+        rw [keyIdx4_false]; exact low4_all_true h_a1f hr4_lt
+      obtain ⟨hr1_ok, _, ht_ok⟩ := (hinv k m false (input / 4) (input % 4) hr4_lt hq_lt es eh hsub).2 hm1 hact1_i
+      rw [keyIdx4_false] at hr1_ok ht_ok hact1_i
+      have hb2_pair := h_b2 (input % 4) hr4_lt
+      simp only [Bool.and_eq_true] at hb2_pair
+      have hb2_r1 := hb2_pair.2
+      set r4 := input % 4
+      set rkMask := Nat.land (Nat.shiftRight r1 (8 * r4)) 0xff
+      cases hzf : Nat.beq rkMask 0 with
       | true =>
-        rw [hsb] at hr2
-        have hc_new : c1 (List.replicate (r + 2) false ++ L') = c' := by
-          have : c1 (List.replicate (r + 2) false ++ L') = c1 (List.replicate (r + 2) false) + c1 L' := by
-            simp [c1, List.count_append]
-          have hz : c1 (List.replicate (r + 2) false) = 0 := by simp [c1, List.count_replicate]
-          omega
-        have hih := ih (List.replicate (r + 2) false ++ L') k2 hc_new hr2
-        simp only [List.length_append, List.length_replicate] at hih
-        nlinarith
+        have hfalse := mask_zero_testBit_false (eo := keyIdx4 es (eh % 4)) hzf
+        rw [testBit_byte _ _ _ (keyIdx4_lt (by omega)), hr1_ok] at hfalse; cases hfalse
       | false =>
-        rw [hsb] at hr2
-        obtain ⟨k3, hk3, hr3⟩ := Runs.split (step4_2439_A0 (List.replicate (r + 2) false ++ L')) hr2
-        have hc_new : c1 (false :: false :: (List.replicate (r + 2) false ++ L')) = c' := by
-          have : c1 (false :: false :: (List.replicate (r + 2) false ++ L')) = c1 (List.replicate (r + 2) false) + c1 L' := by
-            simp [c1, List.count_append, List.count_cons_of_ne (by decide : false ≠ true)]
-          have hz : c1 (List.replicate (r + 2) false) = 0 := by simp [c1, List.count_replicate]
+        rw [hzf] at hb2_r1
+        simp only [Bool.false_eq_true, ↓reduceIte] at hb2_r1
+        rcases hsl_r : sl.get r4 with ⟨t1r, t2r, cr, bbr⟩
+        rw [hsl_r] at hb2_r1
+        simp only [Bool.and_eq_true, Nat.ble_eq] at hb2_r1
+        rcases hb2_r1 with ⟨⟨⟨ht1, ht2⟩, hcr⟩, hcbb⟩
+        unfold TexpVal at ht_ok
+        rw [hsl_r] at ht_ok
+        by_cases hnlt5 : n < 5
+        · simp only [hnlt5, ↓reduceIte]
+          have : n = 3 ∨ n = 4 := by omega
+          rcases this with rfl | rfl
+          · have hm_eq : m = 1 := rfl; rw [hm_eq] at ht_ok; simp at ht_ok; norm_num; omega
+          · have hm_eq : m = 2 := rfl; rw [hm_eq] at ht_ok; simp at ht_ok; norm_num; omega
+        · simp only [hnlt5, ↓reduceIte]
+          have hm3 : 3 ≤ m := by omega
+          simp only [show ¬(m = 1) by omega, show ¬(m = 2) by omega, ↓reduceIte] at ht_ok
+          have hc_r4 := h_act1 r4 (by omega)
+          dsimp only [rkMask] at hzf
+          rw [hact1_i, hsl_r, hzf] at hc_r4
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Bool.not_false, Nat.ble_eq] at hc_r4
+          have hpos_cb : 65 ≤ cr + bbr := hc_r4.1.2
+          set X := 2 ^ (m - 3)
+          have hX1 : 1 ≤ X := Nat.one_le_pow _ 2 (by decide)
+          have hpow_n : 2 ^ (n + 2) = 128 * X := by
+            dsimp [X]; rw [show n + 2 = 7 + (m - 3) by omega, pow_add]; norm_num
+          rw [hpow_n]
+          have hmul : cr * (X - 1) ≤ 128 * (X - 1) := Nat.mul_le_mul_right _ hcr
+          have hX_sub : X - 1 + 1 = X := by omega
+          have h1 : cr * X = cr * (X - 1) + cr := by
+            conv_lhs => rw [← hX_sub]
+            ring
+          have h2 : 128 * X = 128 * (X - 1) + 128 := by
+            conv_lhs => rw [← hX_sub]
+            ring
           omega
-        have hih := ih (false :: false :: (List.replicate (r + 2) false ++ L')) k3 hc_new hr3
-        simp only [List.length_cons, List.length_append, List.length_replicate] at hih
-        nlinarith
-
-lemma phase2_2439 (sb : Bool) (L : List Bool) (k : ℕ) (hrun : Runs 2439 ⟨sb, L, 0⟩ k none) :
-    k ≤ 4 * (c1 L + 1) * (L.length + 5) + 6 * (c1 L) * (c1 L) + 5 := by
-  cases sb with
-  | true =>
-    have := phase2_2439_B (c1 L) L k rfl hrun
-    nlinarith
-  | false =>
-    obtain ⟨k1, hk1, hr1⟩ := Runs.split (step4_2439_A0 L) hrun
-    have hc : c1 (false :: false :: L) = c1 L := by
-      simp [c1, List.count_cons_of_ne (by decide : false ≠ true)]
-    have hB := phase2_2439_B (c1 L) (false :: false :: L) k1 hc hr1
-    simp only [List.length_cons] at hB
-    nlinarith
-
-lemma bound_2439 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 2439 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  by_cases hn7 : n ≤ 7
-  · exact checkSmall7_sound (isTrap := fun _ => false) (fun _ h => by cases h) (by decide) hn hn7 hf hrun
-  · rcases mechB_phase1_init (rule := 2439) (fun sb h => sb && decide (h % 2 = 0))
-      (fun sb h => by cases sb <;> ((have : h % 2 = 0 ∨ h % 2 = 1 := by omega); rcases this with hm | hm <;> simp [hm] <;> decide))
-      (fun sb h hh => by
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hh
-        obtain ⟨rfl, hm⟩ := hh
-        refine ⟨hm, by decide, by simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨by decide, by omega⟩⟩)
-      hn hf hrun with hle | ⟨t, sb, L, k', hk, hL, ht, hr⟩
-    · exact mechB_quad12_le_bound (by omega) (by nlinarith)
-    · have hc : c1 L ≤ L.length := by have := c0_add_c1 L; omega
-      have hp2 := phase2_2439 sb L k' hr
-      exact mechB_quad12_le_bound (by omega) (by nlinarith)
-
-lemma swap_2439_2242 : ∀ sb rd, rd < 2 →
-    trStateB 2242 (!sb) rd = !(trStateB 2439 sb rd) ∧
-    trWrite 2242 (!sb) rd = trWrite 2439 sb rd ∧
-    trOut 2242 (!sb) rd = trOut 2439 sb rd := by
-  intro sb rd hrd
-  have hmod : rd = 0 ∨ rd = 1 := by omega
-  rcases hmod with rfl | rfl <;> cases sb <;> decide
-
-lemma bound_2242 {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs 2242 ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  by_cases hn7 : n ≤ 7
-  · exact checkSmall7_sound (isTrap := fun _ => false) (fun _ h => by cases h) (by decide) hn hn7 hf hrun
-  · rcases mechB_phase1_init (rule := 2242) (fun sb h => !sb && decide (h % 2 = 0))
-      (fun sb h => by cases sb <;> ((have : h % 2 = 0 ∨ h % 2 = 1 := by omega); rcases this with hm | hm <;> simp [hm] <;> decide))
-      (fun sb h hh => by
-        simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hh
-        obtain ⟨rfl, hm⟩ := hh
-        refine ⟨hm, by decide, by simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq]; exact ⟨by decide, by omega⟩⟩)
-      hn hf hrun with hle | ⟨t, sb, L, k', hk, hL, ht, hr⟩
-    · exact mechB_quad12_le_bound (by omega) (by nlinarith)
-    · have hr2439 : Runs 2439 ⟨!sb, L, 0⟩ k' none := by
-        have h1 : Runs 2242 ⟨!(!sb), L, 0⟩ k' none := by simpa using hr
-        exact runs_swap_state swap_2439_2242 h1
-      have hc : c1 L ≤ L.length := by have := c0_add_c1 L; omega
-      have hp2 := phase2_2439 (!sb) L k' hr2439
-      exact mechB_quad12_le_bound (by omega) (by nlinarith)
-
-def isSpecial19 (rule : ℕ) : Bool :=
-  rule == 378 || rule == 1351 || rule == 2289 || rule == 1953 ||
-  rule == 3626 || rule == 3717 || rule == 924 || rule == 2142 ||
-  rule == 2207 || rule == 2506 || rule == 2947 || rule == 3427 || rule == 3854 ||
-  rule == 1507 || rule == 3555 || rule == 2183 || rule == 2439 || rule == 2242 || rule == 2246
-
-lemma bound_of_isSpecial19 {rule n input k : ℕ} (hs : isSpecial19 rule = true)
-    (hn : 0 < n) (hf : fits n input) (hrun : Runs rule ⟨false, [], input⟩ k none) :
-    k ≤ bound n := by
-  unfold isSpecial19 at hs
-  simp only [Bool.or_eq_true, beq_iff_eq] at hs
-  rcases hs with (((((((((((((((((rfl | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl
-  · exact le_bound_of_exp hn ((allOnesWorst_378 hn).2 input hf k hrun)
-  · exact le_bound_of_exp hn ((allOnesWorst_1351 hn).2 input hf k hrun)
-  · exact bound_2289 hn hf hrun
-  · exact bound_1953 hn hf hrun
-  · exact bound_3626 hn hf hrun
-  · exact bound_3717 hn hf hrun
-  · exact bound_924 hn hf hrun
-  · exact bound_2142 hn hf hrun
-  · exact bound_2207 hrun
-  · exact bound_2506 hf hrun
-  · exact bound_2947 hf hrun
-  · exact bound_3427 hn hf hrun
-  · exact bound_3854 hn hf hrun
-  · exact bound_1507 hn hf hrun
-  · exact bound_3555 hn hf hrun
-  · exact bound_2183 hn hf hrun
-  · exact bound_2439 hn hf hrun
-  · exact bound_2242 hn hf hrun
-  · exact bound_2246 hn hf hrun
-
-/-! ## Section 6: Abstract Interpretation Certificate Engine & Soundness Proofs -/
-
-inductive BST (α : Type) where
-  | e
-  | nd (x : α) (l r : BST α)
-
-def BST.all {α : Type} (p : α → Bool) : BST α → Bool
-  | .e => true
-  | .nd x l r => p x && l.all p && r.all p
-
-def BST.find {α : Type} (key : α → ℕ) (k : ℕ) : BST α → Option α
-  | .e => none
-  | .nd x l r =>
-    let kx := key x
-    if k == kx then some x
-    else if k < kx then l.find key k
-    else r.find key k
-
-lemma BST.find_all {α : Type} {key : α → ℕ} {p : α → Bool} {t : BST α} {k : ℕ} {x : α}
-    (hall : t.all p = true) (hfind : t.find key k = some x) : p x = true ∧ key x = k := by
-  induction t with
-  | e => simp [BST.find] at hfind
-  | nd y l r ihl ihr =>
-    simp only [BST.all, Bool.and_eq_true] at hall
-    simp only [BST.find] at hfind
-    by_cases heq : k == key y
-    · simp only [heq, ↓reduceIte, Option.some.injEq] at hfind
-      subst hfind
-      simp only [beq_iff_eq] at heq
-      exact ⟨hall.1.1, heq.symm⟩
-    · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hfind
-      split_ifs at hfind
-      · exact ihl hall.1.2 hfind
-      · exact ihr hall.2 hfind
 
 inductive CTree where
-  | z
-  | v (x : ℕ)
-  | b (l r : CTree)
-
-def pow256 : ℕ → ℕ
-  | 0 => 1 | 1 => 256 | 2 => 65536 | 3 => 16777216 | 4 => 4294967296
-  | 5 => 1099511627776 | 6 => 281474976710656 | 7 => 72057594037927936
-  | 8 => 18446744073709551616 | 9 => 4722366482869645213696
-  | 10 => 1208925819614629174706176 | 11 => 309485009821345068724781056
-  | 12 => 79228162514264337593543950336 | 13 => 20282409603651670423947251286016
-  | 14 => 5192296858534827628530496329220096 | 15 => 1329227995784915872903807060280344576
-  | _ => 1
-
-def pow2_16 : ℕ → ℕ
-  | 0 => 1 | 1 => 2 | 2 => 4 | 3 => 8 | 4 => 16 | 5 => 32 | 6 => 64 | 7 => 128
-  | 8 => 256 | 9 => 512 | 10 => 1024 | 11 => 2048 | 12 => 4096 | 13 => 8192 | 14 => 16384 | 15 => 32768
-  | _ => 1
-
-def bit32 (m0 m1 s : ℕ) : Bool :=
-  if s < 16 then (m0 / pow2_16 s) % 2 == 1 else (m1 / pow2_16 (s - 16)) % 2 == 1
-
-def getByte (chunk j : ℕ) : ℕ := (chunk / pow256 j) % 256
-
-def CTree.getChunk : CTree → ℕ → ℕ → ℕ
-  | .z, _, _ => 0
-  | .v x, _, _ => x
-  | .b l r, w, idx =>
-    let h := w / 2
-    if idx < h then l.getChunk h idx else r.getChunk h (idx - h)
-
-def CTree.get (t : CTree) (w s : ℕ) : ℕ :=
-  getByte (t.getChunk w (s / 16)) (s % 16)
-
-def get32Code (c0 c1 s : ℕ) : ℕ :=
-  if s < 16 then getByte c0 s else getByte c1 (s - 16)
-
-def CTree.allStatesInner (p : ℕ → ℕ → Bool) (chunk base : ℕ) : ℕ → Bool
-  | 0 => true
-  | j + 1 =>
-    let code := getByte chunk j
-    (if code == 0 then true else p (base + j) code) && CTree.allStatesInner p chunk base j
-
-def CTree.allStates (p : ℕ → ℕ → Bool) : CTree → ℕ → ℕ → Bool
-  | .z, _, _ => true
-  | .v chunk, base, w => (w == 1) && CTree.allStatesInner p chunk base 16
-  | .b l r, base, w =>
-    let h := w / 2
-    (2 * h == w) && l.allStates p base h && r.allStates p (base + h * 16) h
-
-lemma CTree.allStatesInner_sound {p : ℕ → ℕ → Bool} {chunk base : ℕ} :
-    ∀ (m : ℕ), CTree.allStatesInner p chunk base m = true →
-      ∀ j < m, getByte chunk j ≠ 0 → p (base + j) (getByte chunk j) = true := by
-  intro m
-  induction m with
-  | zero => intro _ _ hj; omega
-  | succ m' ih =>
-    intro h j hj hnz
-    simp only [CTree.allStatesInner, Bool.and_eq_true] at h
-    by_cases heq : j = m'
-    · subst heq
-      have h1 := h.1
-      have hbeq : (getByte chunk j == 0) = false := beq_false_of_ne hnz
-      simp only [hbeq, Bool.false_eq_true, ↓reduceIte] at h1
-      exact h1
-    · exact ih h.2 j (by omega) hnz
-
-lemma CTree.allStates_sound_aux {p : ℕ → ℕ → Bool} :
-    ∀ (t : CTree) (base w idx j : ℕ),
-      idx < w → j < 16 → t.allStates p base w = true →
-      getByte (t.getChunk w idx) j ≠ 0 →
-      p (base + idx * 16 + j) (getByte (t.getChunk w idx) j) = true := by
-  intro t
-  induction t with
-  | z =>
-    intro base w idx j _ _ _ hnz
-    simp [CTree.getChunk, getByte] at hnz
-  | v chunk =>
-    intro base w idx j hidx hj hall hnz
-    simp only [CTree.allStates, Bool.and_eq_true, beq_iff_eq] at hall
-    have hidx0 : idx = 0 := by omega
-    subst hidx0
-    simp only [CTree.getChunk, zero_mul, add_zero] at hnz ⊢
-    exact CTree.allStatesInner_sound 16 hall.2 j hj hnz
-  | b l r ihl ihr =>
-    intro base w idx j hidx hj hall hnz
-    simp only [CTree.allStates, Bool.and_eq_true, beq_iff_eq] at hall
-    obtain ⟨⟨h2h, hl⟩, hr⟩ := hall
-    simp only [CTree.getChunk] at hnz ⊢
-    by_cases hlt : idx < w / 2
-    · simp only [hlt, ↓reduceIte] at hnz ⊢
-      exact ihl base (w / 2) idx j hlt hj hl hnz
-    · simp only [hlt, ↓reduceIte] at hnz ⊢
-      have hres := ihr (base + w / 2 * 16) (w / 2) (idx - w / 2) j (by omega) hj hr hnz
-      have haddr : base + w / 2 * 16 + (idx - w / 2) * 16 + j = base + idx * 16 + j := by
-        have : w / 2 * 16 + (idx - w / 2) * 16 = idx * 16 := by
-          rw [← Nat.add_mul]; congr 1; omega
-        omega
-      rwa [haddr] at hres
-
-lemma CTree.allStates_sound {p : ℕ → ℕ → Bool} {t : CTree} {w s : ℕ}
-    (hs : s < w * 16) (hall : t.allStates p 0 w = true) (hnz : t.get w s ≠ 0) :
-    p s (t.get w s) = true := by
-  have h1 := CTree.allStates_sound_aux t 0 w (s / 16) (s % 16) (by omega) (Nat.mod_lt _ (by norm_num)) hall hnz
-  have haddr : 0 + s / 16 * 16 + s % 16 = s := by omega
-  rwa [haddr] at h1
-
-/-! ### Weights, Deltas, and Edge Soundness -/
-
-def getW (ws : List (ℕ × ℕ × ℕ × ℕ)) (p : ℕ) : ℕ × ℕ × ℕ × ℕ :=
-  match ws, p with
-  | [], _ => (0, 0, 0, 0)
-  | w :: _, 0 => w
-  | _ :: rest, p + 1 => getW rest p
-
-def checkWsMono : List (ℕ × ℕ × ℕ × ℕ) → Bool
-  | [] => false
-  | [_] => true
-  | (a0, a1, a2, a3) :: (b0, b1, b2, b3) :: rest =>
-    (b0 ≤ a0) && (b1 ≤ a1) && (b2 ≤ a2) && (b3 ≤ a3) && checkWsMono ((b0, b1, b2, b3) :: rest)
-
-lemma checkWsMono_step {ws : List (ℕ × ℕ × ℕ × ℕ)} (h : checkWsMono ws = true) (p : ℕ) :
-    (getW ws (p + 1)).1 ≤ (getW ws p).1 ∧
-    (getW ws (p + 1)).2.1 ≤ (getW ws p).2.1 ∧
-    (getW ws (p + 1)).2.2.1 ≤ (getW ws p).2.2.1 ∧
-    (getW ws (p + 1)).2.2.2 ≤ (getW ws p).2.2.2 := by
-  induction ws generalizing p with
-  | nil => simp [checkWsMono] at h
-  | cons a rest ih =>
-    cases rest with
-    | nil =>
-      cases p with
-      | zero => simp [getW]
-      | succ p' => simp [getW]
-    | cons b rest' =>
-      rcases a with ⟨a0, a1, a2, a3⟩
-      rcases b with ⟨b0, b1, b2, b3⟩
-      simp only [checkWsMono, Bool.and_eq_true, decide_eq_true_eq] at h
-      cases p with
-      | zero => simp [getW]; exact ⟨h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2⟩
-      | succ p' => exact ih h.2 p'
-
-lemma checkWsMono_le {ws : List (ℕ × ℕ × ℕ × ℕ)} (h : checkWsMono ws = true) {p1 p2 : ℕ} (hle : p1 ≤ p2) :
-    (getW ws p2).1 ≤ (getW ws p1).1 ∧
-    (getW ws p2).2.1 ≤ (getW ws p1).2.1 ∧
-    (getW ws p2).2.2.1 ≤ (getW ws p1).2.2.1 ∧
-    (getW ws p2).2.2.2 ≤ (getW ws p1).2.2.2 := by
-  induction p2, hle using Nat.le_induction with
-  | base => exact ⟨le_rfl, le_rfl, le_rfl, le_rfl⟩
-  | succ k _ ih =>
-    have hs := checkWsMono_step h k
-    exact ⟨hs.1.trans ih.1, hs.2.1.trans ih.2.1, hs.2.2.1.trans ih.2.2.1, hs.2.2.2.trans ih.2.2.2⟩
-
-def addDelta (w ds lhs rhs : ℕ) : ℕ × ℕ :=
-  if ds == 0 then (lhs + w, rhs)
-  else if ds == 1 then (lhs, rhs)
-  else (lhs, rhs + (ds - 1) * w)
-
-def deltaRel (old new ds : ℕ) : Prop :=
-  new + (if ds = 0 then 1 else 0) = old + (if 1 < ds then ds - 1 else 0)
-
-lemma addDelta_eq {w ds old new lhs rhs : ℕ} (hd : deltaRel old new ds) :
-    (addDelta w ds lhs rhs).2 + w * old + lhs = (addDelta w ds lhs rhs).1 + w * new + rhs := by
-  unfold deltaRel at hd
-  unfold addDelta
-  by_cases h0 : ds = 0
-  · subst h0; simp only [beq_self_eq_true, ↓reduceIte, Nat.not_lt_zero, add_zero] at hd ⊢
-    have : w * old = w * new + w := by rw [← hd]; ring
-    omega
-  · have h0b : (ds == 0) = false := beq_false_of_ne h0
-    by_cases h1 : ds = 1
-    · subst h1; simp only [h0, h0b, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, lt_self_iff_false, add_zero] at hd ⊢
-      rw [hd]; omega
-    · have h1b : (ds == 1) = false := beq_false_of_ne h1
-      have hgt : 1 < ds := by omega
-      simp only [h0, h0b, h1b, hgt, Bool.false_eq_true, ↓reduceIte, add_zero] at hd ⊢
-      have : w * new = w * old + (ds - 1) * w := by rw [hd]; ring
-      omega
-
-def checkEdge (ws : List (ℕ × ℕ × ℕ × ℕ)) (codeS codeT d0 d1 d2 d3 : ℕ) : Bool :=
-  if codeT == 0 then false
-  else if codeS == 1 then (codeT == 1)
-  else if codeT == 1 then true
-  else
-    let pS := (codeS - 2) % 8; let cS := (codeS - 2) / 8
-    let pT := (codeT - 2) % 8; let cT := (codeT - 2) / 8
-    if pT < pS then false
-    else
-      let (w0, w1, w2, w3) := getW ws pT
-      let (l0, r0) := addDelta w0 d0 cS (cT + 1)
-      let (l1, r1) := addDelta w1 d1 l0 r0
-      let (l2, r2) := addDelta w2 d2 l1 r1
-      let (l3, r3) := addDelta w3 d3 l2 r2
-      r3 ≤ l3
-
-def potOf (ws : List (ℕ × ℕ × ℕ × ℕ)) (code : ℕ) (c : Config) : ℕ :=
-  let p := (code - 2) % 8
-  let cs := (code - 2) / 8
-  let (w0, w1, w2, w3) := getW ws p
-  cs + w0 * hZeros c.high + w1 * popc c.high + w2 * c0 c.lower + w3 * c1 c.lower
-
-lemma checkEdge_sound {ws : List (ℕ × ℕ × ℕ × ℕ)} (hmono : checkWsMono ws = true)
-    {c d : Config} {codeS codeT d0 d1 d2 d3 : ℕ}
-    (hchk : checkEdge ws codeS codeT d0 d1 d2 d3 = true)
-    (hd0 : deltaRel (hZeros c.high) (hZeros d.high) d0)
-    (hd1 : deltaRel (popc c.high) (popc d.high) d1)
-    (hd2 : deltaRel (c0 c.lower) (c0 d.lower) d2)
-    (hd3 : deltaRel (c1 c.lower) (c1 d.lower) d3) :
-    codeT ≠ 0 ∧ (codeS = 1 → codeT = 1) ∧ (codeS ≠ 1 → codeT ≠ 1 → potOf ws codeT d + 1 ≤ potOf ws codeS c) := by
-  unfold checkEdge at hchk
-  by_cases hT0 : codeT = 0
-  · subst hT0; simp at hchk
-  · have hT0b : (codeT == 0) = false := beq_false_of_ne hT0
-    simp only [hT0b, Bool.false_eq_true, ↓reduceIte] at hchk
-    refine ⟨hT0, ?_, ?_⟩
-    · intro hS1
-      subst hS1; simp only [beq_self_eq_true, ↓reduceIte, beq_iff_eq] at hchk; exact hchk
-    · intro hS1 hT1
-      have hS1b : (codeS == 1) = false := beq_false_of_ne hS1
-      have hT1b : (codeT == 1) = false := beq_false_of_ne hT1
-      simp only [hS1b, hT1b, Bool.false_eq_true, ↓reduceIte] at hchk
-      by_cases hplt : (codeT - 2) % 8 < (codeS - 2) % 8
-      · simp only [hplt, ↓reduceIte] at hchk; cases hchk
-      · simp only [hplt, ↓reduceIte, decide_eq_true_eq] at hchk
-        have hple : (codeS - 2) % 8 ≤ (codeT - 2) % 8 := by omega
-        have hwle := checkWsMono_le hmono hple
-        set wS := getW ws ((codeS - 2) % 8)
-        set wT := getW ws ((codeT - 2) % 8)
-        set p0 := addDelta wT.1 d0 ((codeS - 2) / 8) ((codeT - 2) / 8 + 1)
-        set p1 := addDelta wT.2.1 d1 p0.1 p0.2
-        set p2 := addDelta wT.2.2.1 d2 p1.1 p1.2
-        set p3 := addDelta wT.2.2.2 d3 p2.1 p2.2
-        have e0 : p0.2 + wT.1 * hZeros c.high + (codeS - 2) / 8 =
-            p0.1 + wT.1 * hZeros d.high + ((codeT - 2) / 8 + 1) := addDelta_eq hd0
-        have e1 : p1.2 + wT.2.1 * popc c.high + p0.1 =
-            p1.1 + wT.2.1 * popc d.high + p0.2 := addDelta_eq hd1
-        have e2 : p2.2 + wT.2.2.1 * c0 c.lower + p1.1 =
-            p2.1 + wT.2.2.1 * c0 d.lower + p1.2 := addDelta_eq hd2
-        have e3 : p3.2 + wT.2.2.2 * c1 c.lower + p2.1 =
-            p3.1 + wT.2.2.2 * c1 d.lower + p2.2 := addDelta_eq hd3
-        have hr3 : p3.2 ≤ p3.1 := hchk
-        have hT_ineq : (codeT - 2) / 8 + wT.1 * hZeros d.high + wT.2.1 * popc d.high +
-            wT.2.2.1 * c0 d.lower + wT.2.2.2 * c1 d.lower + 1 ≤
-            (codeS - 2) / 8 + wT.1 * hZeros c.high + wT.2.1 * popc c.high +
-            wT.2.2.1 * c0 c.lower + wT.2.2.2 * c1 c.lower := by omega
-        have hm0 : wT.1 * hZeros c.high ≤ wS.1 * hZeros c.high := Nat.mul_le_mul_right _ hwle.1
-        have hm1 : wT.2.1 * popc c.high ≤ wS.2.1 * popc c.high := Nat.mul_le_mul_right _ hwle.2.1
-        have hm2 : wT.2.2.1 * c0 c.lower ≤ wS.2.2.1 * c0 c.lower := Nat.mul_le_mul_right _ hwle.2.2.1
-        have hm3 : wT.2.2.2 * c1 c.lower ≤ wS.2.2.2 * c1 c.lower := Nat.mul_le_mul_right _ hwle.2.2.2
-        unfold potOf
-        change (codeT - 2) / 8 + wT.1 * hZeros d.high + wT.2.1 * popc d.high +
-            wT.2.2.1 * c0 d.lower + wT.2.2.2 * c1 d.lower + 1 ≤
-            (codeS - 2) / 8 + wS.1 * hZeros c.high + wS.2.1 * popc c.high +
-            wS.2.2.1 * c0 c.lower + wS.2.2.2 * c1 c.lower
-        omega
-
-/-! ### Exact Step Delta Lemmas for H and L -/
-
-def hOut4N (hc w b : ℕ) : ℕ :=
-  if hc < 2 then (if w == 1 then 2 + b else b) else 2 + b
-
-def hOut4 (hc w b : ℕ) : ℕ × ℕ × ℕ :=
-  let rd := hc % 2
-  let nhc := if hc < 2 then (if w == 1 then 2 + b else b) else 2 + b
-  let d0 := if hc < 2 then 1 + rd - b else 2 + rd - w - b
-  let d1 := 1 + w + b - rd
-  (nhc, d0, d1)
-
-def hOut8 (hc w b : ℕ) : ℕ × ℕ × ℕ :=
-  let rd := hc % 2
-  let nhc := if hc < 2 then 2 * w + b else 4 + 2 * w + b
-  let d0 := if hc < 2 then 1 + rd - b else 2 + rd - w - b
-  let d1 := 1 + w + b - rd
-  (nhc, d0, d1)
-
-def hClass4 (h : ℕ) : ℕ := if h < 2 then h else 2 + h % 2
-def hClass8 (h : ℕ) : ℕ := if h < 4 then h else 4 + h % 4
-
-lemma hClass4_mod2 (h : ℕ) : hClass4 h % 2 = h % 2 := by
-  unfold hClass4; split_ifs <;> omega
-
-lemma hClass8_mod2 (h : ℕ) : hClass8 h % 2 = h % 2 := by
-  unfold hClass8; split_ifs <;> omega
-
-lemma hOut_deltas (h : ℕ) (w b : Bool) :
-    let hc4 := hClass4 h
-    let hc8 := hClass8 h
-    (hOut4 hc4 w.toNat b.toNat).1 = hClass4 (2 * (2 * (h / 2) + w.toNat) + b.toNat) ∧
-    (hOut8 hc8 w.toNat b.toNat).1 = hClass8 (2 * (2 * (h / 2) + w.toNat) + b.toNat) ∧
-    deltaRel (hZeros h) (hZeros (2 * (2 * (h / 2) + w.toNat) + b.toNat)) (hOut4 hc4 w.toNat b.toNat).2.1 ∧
-    deltaRel (popc h) (popc (2 * (2 * (h / 2) + w.toNat) + b.toNat)) (hOut4 hc4 w.toNat b.toNat).2.2 ∧
-    (hOut8 hc8 w.toNat b.toNat).2 = (hOut4 hc4 w.toNat b.toNat).2 := by
-  have hlt2 : (hClass4 h < 2 ↔ h < 2) := by unfold hClass4; split_ifs <;> omega
-  have hlt2_8 : (hClass8 h < 2 ↔ h < 2) := by unfold hClass8; split_ifs <;> omega
-  have hmd4 := hClass4_mod2 h
-  have hmd8 := hClass8_mod2 h
-  by_cases hh : h < 2
-  · interval_cases h <;> cases w <;> cases b <;>
-      simp [hOut4, hOut8, hClass4, hClass8, deltaRel, hZeros, hLen, popc]
-  · have hge2 : 2 ≤ h := by omega
-    have hhl := hLen_out_ge2 hge2 w b
-    have hpc := popc_out h w b
-    have hz1 := hZeros_add_popc h
-    have hz2 := hZeros_add_popc (2 * (2 * (h / 2) + w.toNat) + b.toNat)
-    have h4ge : 4 ≤ 2 * (2 * (h / 2) + w.toNat) + b.toNat := by omega
-    have h2ge : 2 ≤ 2 * (2 * (h / 2) + w.toNat) + b.toNat := by omega
-    have hnh4 : hClass4 (2 * (2 * (h / 2) + w.toNat) + b.toNat) = 2 + b.toNat := by
-      unfold hClass4; rw [if_neg (by omega)]; cases b <;> simp
-    have hnh8 : hClass8 (2 * (2 * (h / 2) + w.toNat) + b.toNat) = 4 + 2 * w.toNat + b.toNat := by
-      unfold hClass8; rw [if_neg (by omega)]; cases w <;> cases b <;> simp <;> omega
-    have hhc4_not : ¬ hClass4 h < 2 := by omega
-    have hhc8_not : ¬ hClass8 h < 2 := by omega
-    simp only [hOut4, hOut8, hhc4_not, hhc8_not, ↓reduceIte, hmd4, hmd8, hnh4, hnh8]
-    refine ⟨trivial, trivial, ?_, ?_, trivial⟩
-    · unfold deltaRel
-      have hm : h % 2 = 0 ∨ h % 2 = 1 := by omega
-      rcases hm with hm | hm <;> cases w <;> cases b <;> simp [hm] at hpc hz2 hhl ⊢ <;> omega
-    · unfold deltaRel
-      have hm : h % 2 = 0 ∨ h % 2 = 1 := by omega
-      rcases hm with hm | hm <;> cases w <;> cases b <;> simp [hm] at hpc hz2 hhl ⊢ <;> omega
-
-lemma hIn_deltas (h : ℕ) :
-    let d0 := if h < 2 then (if h = 0 then 1 else 2) else h % 2
-    let d1 := 1 - h % 2
-    deltaRel (hZeros h) (hZeros (h / 2)) d0 ∧
-    deltaRel (popc h) (popc (h / 2)) d1 := by
-  by_cases hh : h < 2
-  · interval_cases h <;> simp [deltaRel, hZeros, hLen, popc]
-  · have hge2 : 2 ≤ h := by omega
-    have hhl := hLen_div2 hge2
-    have hpc := popc_div2 h
-    have hz1 := hZeros_add_popc h
-    have hz2 := hZeros_add_popc (h / 2)
-    have hm : h % 2 = 0 ∨ h % 2 = 1 := by omega
-    rcases hm with hm | hm <;> simp [deltaRel, hh, hm] at hpc ⊢ <;> omega
-
-lemma lIn_deltas (L : List Bool) (w : Bool) :
-    deltaRel (c0 L) (c0 (w :: L)) (1 + (1 - w.toNat)) ∧
-    deltaRel (c1 L) (c1 (w :: L)) (1 + w.toNat) := by
-  cases w
-  · simp [deltaRel, c0, c1, List.count_cons_self, List.count_cons_of_ne (by decide : false ≠ true)]
-  · simp [deltaRel, c0, c1, List.count_cons_self, List.count_cons_of_ne (by decide : true ≠ false)]
-
-lemma lOut_deltas (L : List Bool) (b : Bool) :
-    deltaRel (c0 (b :: L)) (c0 L) b.toNat ∧
-    deltaRel (c1 (b :: L)) (c1 L) (1 - b.toNat) := by
-  cases b
-  · simp [deltaRel, c0, c1, List.count_cons_self, List.count_cons_of_ne (by decide : false ≠ true)]
-  · simp [deltaRel, c0, c1, List.count_cons_self, List.count_cons_of_ne (by decide : true ≠ false)]
-
-/-! ### List Abstractions: `lClass4`, `lClass9`, `lClass39` -/
-
-def lClass4 (L : List Bool) : ℕ :=
-  if L.isEmpty then 0 else if c1 L == 0 then 1 else if c0 L == 0 then 2 else 3
-
-lemma lClass4_lt4 (L : List Bool) : lClass4 L < 4 := by
-  unfold lClass4; split_ifs <;> omega
-
-lemma lClass4_eq0_iff (L : List Bool) : lClass4 L = 0 ↔ L = [] := by
-  cases L with
-  | nil => simp [lClass4]
-  | cons _ _ => simp only [lClass4, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, reduceCtorEq, iff_false]; split_ifs <;> decide
-
-lemma lClass4_push (L : List Bool) (w : Bool) :
-    lClass4 (w :: L) =
-      let lc := lClass4 L
-      if lc == 0 then (if w.toNat == 1 then 2 else 1)
-      else if lc == 1 then (if w.toNat == 1 then 3 else 1)
-      else if lc == 2 then (if w.toNat == 1 then 2 else 3)
-      else 3 := by
-  cases L with
-  | nil => cases w <;> simp [lClass4, c0, c1]
-  | cons x xs =>
-    have hlen : 0 < (x :: xs).length := by simp
-    have hsum := c0_add_c1 (x :: xs)
-    cases w
-    · simp only [lClass4, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, Bool.toNat_false,
-        c0, c1, List.count_cons_self, List.count_cons_of_ne (by decide : false ≠ true)] at hsum ⊢
-      by_cases h1 : List.count true (x :: xs) = 0
-      · simp [h1]
-      · have h1b : (List.count true (x :: xs) == 0) = false := beq_false_of_ne h1
-        by_cases h0 : List.count false (x :: xs) = 0
-        · simp [h1b, h0]
-        · simp [h1b, beq_false_of_ne h0]
-    · simp only [lClass4, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, Bool.toNat_true,
-        c0, c1, List.count_cons_self, List.count_cons_of_ne (by decide : true ≠ false)] at hsum ⊢
-      by_cases h1 : List.count true (x :: xs) = 0
-      · have h0 : List.count false (x :: xs) ≠ 0 := by omega
-        simp [h1, beq_false_of_ne h0]
-      · have h1b : (List.count true (x :: xs) == 0) = false := beq_false_of_ne h1
-        by_cases h0 : List.count false (x :: xs) = 0
-        · simp [h1b, h0]
-        · simp [h1b, beq_false_of_ne h0]
-
-lemma lClass4_pop (b : Bool) (L : List Bool) :
-    (lClass4 (b :: L) = 1 → b = false ∧ (lClass4 L = 0 ∨ lClass4 L = 1)) ∧
-    (lClass4 (b :: L) = 2 → b = true ∧ (lClass4 L = 0 ∨ lClass4 L = 2)) ∧
-    (lClass4 (b :: L) = 3 → (b = false ∧ (lClass4 L = 2 ∨ lClass4 L = 3)) ∨
-                            (b = true ∧ (lClass4 L = 1 ∨ lClass4 L = 3))) := by
-  have hpush := lClass4_push L b
-  have hlt := lClass4_lt4 L
-  cases b <;> (interval_cases h : lClass4 L <;> simp at hpush <;> simp [hpush])
-
-def lClass9 : List Bool → ℕ
-  | [] => 0
-  | b :: rest => 1 + 4 * b.toNat + lClass4 rest
-
-lemma lClass9_lt9 (L : List Bool) : lClass9 L < 9 := by
-  cases L with
-  | nil => simp [lClass9]
-  | cons b rest =>
-    have := lClass4_lt4 rest
-    cases b <;> simp [lClass9] <;> omega
-
-lemma lClass9_push (L : List Bool) (w : Bool) :
-    lClass9 (w :: L) =
-      let lc := lClass9 L
-      if lc == 0 then 1 + 4 * w.toNat
-      else
-        let b := (lc - 1) / 4; let tail := (lc - 1) % 4
-        let nt := if tail == 0 then (if b == 1 then 2 else 1)
-                  else if tail == 1 then (if b == 1 then 3 else 1)
-                  else if tail == 2 then (if b == 1 then 2 else 3)
-                  else 3
-        1 + 4 * w.toNat + nt := by
-  cases L with
-  | nil => simp [lClass9, lClass4]
-  | cons x xs =>
-    simp only [lClass9]
-    have hlt := lClass4_lt4 xs
-    have hpush := lClass4_push xs x
-    rw [hpush]; clear hpush
-    have hc : lClass4 xs = 0 ∨ lClass4 xs = 1 ∨ lClass4 xs = 2 ∨ lClass4 xs = 3 := by omega
-    cases x <;> (rcases hc with ht | ht | ht | ht <;> simp [ht])
-
-def splitLast : Bool → List Bool → List Bool × Bool
-  | x, [] => ([], x)
-  | x, y :: ys =>
-    let p := splitLast y ys
-    (x :: p.1, p.2)
-
-def lClass39 : List Bool → ℕ
-  | [] => 0
-  | [b] => 1 + b.toNat
-  | [b1, b2] => 3 + b1.toNat * 2 + b2.toNat
-  | b1 :: b2 :: b3 :: rest =>
-    let (mid, bot) := splitLast b3 rest
-    7 + b1.toNat * 16 + b2.toNat * 8 + lClass4 mid * 2 + bot.toNat
-
-lemma lClass39_lt39 (L : List Bool) : lClass39 L < 39 := by
-  match L with
-  | [] => simp [lClass39]
-  | [b] => cases b <;> simp [lClass39]
-  | [b1, b2] => cases b1 <;> cases b2 <;> simp [lClass39]
-  | b1 :: b2 :: b3 :: rest =>
-    simp only [lClass39]
-    have := lClass4_lt4 (splitLast b3 rest).1
-    cases b1 <;> cases b2 <;> cases (splitLast b3 rest).2 <;> simp <;> omega
-
-lemma lClass39_push_step (w b1 b2 bot : Bool) (midL : List Bool) :
-    7 + w.toNat * 16 + b1.toNat * 8 + lClass4 (b2 :: midL) * 2 + bot.toNat =
-      let lc := 7 + b1.toNat * 16 + b2.toNat * 8 + lClass4 midL * 2 + bot.toNat
-      if lc == 0 then 1 + w.toNat
-      else if lc ≤ 2 then 3 + w.toNat * 2 + (lc - 1)
-      else if lc ≤ 6 then 7 + w.toNat * 16 + ((lc - 3) / 2) * 8 + (lc - 3) % 2
-      else
-        let y := lc - 7; let t1 := y / 16; let t2 := (y / 8) % 2; let mid := (y / 2) % 4; let bot' := y % 2
-        let nmid := if mid == 0 then (if t2 == 1 then 2 else 1)
-                    else if mid == 1 then (if t2 == 1 then 3 else 1)
-                    else if mid == 2 then (if t2 == 1 then 2 else 3)
-                    else 3
-        7 + w.toNat * 16 + t1 * 8 + nmid * 2 + bot' := by
-  have hlt := lClass4_lt4 midL
-  rw [lClass4_push]
-  have hc : lClass4 midL = 0 ∨ lClass4 midL = 1 ∨ lClass4 midL = 2 ∨ lClass4 midL = 3 := by omega
-  cases b1 <;> cases b2 <;> cases bot <;> (rcases hc with hm | hm | hm | hm <;> simp [hm])
-
-lemma lClass39_push (L : List Bool) (w : Bool) :
-    lClass39 (w :: L) =
-      let lc := lClass39 L
-      if lc == 0 then 1 + w.toNat
-      else if lc ≤ 2 then 3 + w.toNat * 2 + (lc - 1)
-      else if lc ≤ 6 then 7 + w.toNat * 16 + ((lc - 3) / 2) * 8 + (lc - 3) % 2
-      else
-        let y := lc - 7; let t1 := y / 16; let t2 := (y / 8) % 2; let mid := (y / 2) % 4; let bot := y % 2
-        let nmid := if mid == 0 then (if t2 == 1 then 2 else 1)
-                    else if mid == 1 then (if t2 == 1 then 3 else 1)
-                    else if mid == 2 then (if t2 == 1 then 2 else 3)
-                    else 3
-        7 + w.toNat * 16 + t1 * 8 + nmid * 2 + bot := by
-  match L with
-  | [] => simp [lClass39]
-  | [b] => cases b <;> simp [lClass39]
-  | [b1, b2] => cases b1 <;> cases b2 <;> simp [lClass39, splitLast, lClass4]
-  | b1 :: b2 :: b3 :: rest =>
-    simp only [lClass39, splitLast]
-    exact lClass39_push_step w b1 b2 (splitLast b3 rest).2 (splitLast b3 rest).1
-
-/-! ### Abstract State Encodings and Init / Small4 Bound Helpers -/
-
-def α32 (c : Config) : ℕ :=
-  (if c.stateB then 16 else 0) + lClass4 c.lower * 4 + hClass4 c.high
-
-def α144 (c : Config) : ℕ :=
-  (if c.stateB then 72 else 0) + lClass9 c.lower * 8 + hClass8 c.high
-
-def α624 (c : Config) : ℕ :=
-  (if c.stateB then 312 else 0) + lClass39 c.lower * 8 + hClass8 c.high
-
-def checkBound1 (c s : ℕ) : Bool :=
-  (c + s ≤ 17) && (c + 2 * s ≤ 31) && (c + 3 * s ≤ 49) && (c + 4 * s ≤ 71) && (c + 5 * s ≤ 125) && (s ≤ 128)
-
-def checkBound5 (c s : ℕ) : Bool :=
-  (c + 5 * s ≤ 125) && (s ≤ 128)
-
-def checkInitCode (ok5 : Bool) (ws : List (ℕ × ℕ × ℕ × ℕ)) (code : ℕ) : Bool :=
-  if code == 0 then false
-  else if code == 1 then true
-  else
-    let p := (code - 2) % 8; let c := (code - 2) / 8
-    let (w0, w1, _, _) := getW ws p
-    let sl := max w0 w1
-    if ok5 then checkBound5 c sl else checkBound1 c sl
-
-lemma checkInitCode_sound {ok5 : Bool} {ws : List (ℕ × ℕ × ℕ × ℕ)} {code n input : ℕ}
-    (hn : 0 < n) (h5 : ok5 = true → 5 ≤ n) (hf : fits n input)
-    (hchk : checkInitCode ok5 ws code = true) :
-    code ≠ 0 ∧ (code ≠ 1 → potOf ws code ⟨false, [], input⟩ ≤ bound n) := by
-  unfold checkInitCode at hchk
-  by_cases h0 : code = 0
-  · subst h0; simp at hchk
-  · have h0b : (code == 0) = false := beq_false_of_ne h0
-    simp only [h0b, Bool.false_eq_true, ↓reduceIte] at hchk
-    refine ⟨h0, fun h1 => ?_⟩
-    have h1b : (code == 1) = false := beq_false_of_ne h1
-    simp only [h1b, Bool.false_eq_true, ↓reduceIte] at hchk
-    set p := (code - 2) % 8
-    set cs := (code - 2) / 8
-    set w := getW ws p
-    have hhl : hLen input ≤ n := hLen_le_of_lt_pow hn hf.2
-    have hsum : hZeros input + popc input = hLen input := hZeros_add_popc input
-    have hpot_le : potOf ws code ⟨false, [], input⟩ ≤ cs + max w.1 w.2.1 * n := by
-      unfold potOf
-      simp only [c0, c1, List.count_nil, mul_zero, add_zero]
-      have h1 : w.1 * hZeros input ≤ max w.1 w.2.1 * hZeros input := Nat.mul_le_mul_right _ (le_max_left _ _)
-      have h2 : w.2.1 * popc input ≤ max w.1 w.2.1 * popc input := Nat.mul_le_mul_right _ (le_max_right _ _)
-      have h3 : max w.1 w.2.1 * hZeros input + max w.1 w.2.1 * popc input = max w.1 w.2.1 * hLen input := by
-        rw [← Nat.mul_add, hsum]
-      have h4 : max w.1 w.2.1 * hLen input ≤ max w.1 w.2.1 * n := Nat.mul_le_mul_left _ hhl
-      change cs + w.1 * hZeros input + w.2.1 * popc input ≤ cs + max w.1 w.2.1 * n
-      omega
-    cases hok : ok5
-    · simp only [hok, Bool.false_eq_true, ↓reduceIte, checkBound1, Bool.and_eq_true, decide_eq_true_eq] at hchk
-      obtain ⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hcs⟩ := hchk
-      exact hpot_le.trans (le_bound_of_linear1
-        (by simpa [cs, w, p] using hc1) (by simpa [cs, w, p] using hc2)
-        (by simpa [cs, w, p] using hc3) (by simpa [cs, w, p] using hc4)
-        (by simpa [cs, w, p] using hc5) (by simpa [cs, w, p] using hcs) hn)
-    · simp only [hok, ↓reduceIte, checkBound5, Bool.and_eq_true, decide_eq_true_eq] at hchk
-      obtain ⟨hc5, hcs⟩ := hchk
-      exact hpot_le.trans (le_bound_of_linear5
-        (by simpa [cs, w, p] using hc5) (by simpa [cs, w, p] using hcs) (h5 hok))
-
-def hLenF : ℕ → ℕ → ℕ
-  | 0, _ => 1
-  | m + 1, h => if h < 2 then 1 else hLenF m (h / 2) + 1
-
-def popcF : ℕ → ℕ → ℕ
-  | 0, _ => 0
-  | m + 1, h => if h == 0 then 0 else h % 2 + popcF m (h / 2)
-
-lemma hLenF_eq : ∀ m h, h < 2 ^ m → hLenF m h = hLen h := by
-  intro m
-  induction m with
-  | zero =>
-    intro h hh
-    have h0 : h = 0 := by omega
-    subst h0; simp [hLenF, hLen]
-  | succ m' ih =>
-    intro h hh
-    unfold hLenF
-    by_cases hlt : h < 2
-    · interval_cases h <;> simp [hLen]
-    · simp only [hlt, ↓reduceIte]
-      have hdiv : h / 2 < 2 ^ m' := by
-        have : 2 ^ (m' + 1) = 2 * 2 ^ m' := by ring
-        omega
-      rw [ih (h / 2) hdiv, ← hLen_div2 (by omega)]
-
-lemma popcF_eq : ∀ m h, h < 2 ^ m → popcF m h = popc h := by
-  intro m
-  induction m with
-  | zero =>
-    intro h hh
-    have h0 : h = 0 := by omega
-    subst h0; simp [popcF, popc]
-  | succ m' ih =>
-    intro h hh
-    unfold popcF
-    by_cases h0 : h = 0
-    · subst h0; simp [popc]
-    · have h0b : (h == 0) = false := beq_false_of_ne h0
-      simp only [h0b, Bool.false_eq_true, ↓reduceIte]
-      have hdiv : h / 2 < 2 ^ m' := by
-        have : 2 ^ (m' + 1) = 2 * 2 ^ m' := by ring
-        omega
-      rw [ih (h / 2) hdiv, ← popc_div2 h]
-
-def potOfF (ws : List (ℕ × ℕ × ℕ × ℕ)) (code : ℕ) (c : Config) : ℕ :=
-  let p := (code - 2) % 8
-  let cs := (code - 2) / 8
-  let (w0, w1, w2, w3) := getW ws p
-  let hl := hLenF 16 c.high
-  let pc := popcF 16 c.high
-  cs + w0 * (hl - pc) + w1 * pc + w2 * c0 c.lower + w3 * c1 c.lower
-
-lemma potOfF_eq (ws : List (ℕ × ℕ × ℕ × ℕ)) (code : ℕ) {c : Config} (hh : c.high < 65536) :
-    potOfF ws code c = potOf ws code c := by
-  unfold potOfF potOf hZeros
-  have h1 : hLenF 16 c.high = hLen c.high := hLenF_eq 16 c.high (by omega)
-  have h2 : popcF 16 c.high = popc c.high := popcF_eq 16 c.high (by omega)
-  rw [h1, h2]
-
-def checkSimPot (rule : ℕ) (α : Config → ℕ) (getCode : ℕ → ℕ) (ws : List (ℕ × ℕ × ℕ × ℕ))
-    (bnd : ℕ) : ℕ → ℕ → Config → Bool
-  | 0, taken, c =>
-    let code := getCode (α c)
-    (code == 1) || (code ≠ 0 && c.high < 65536 && taken + potOfF ws code c ≤ bnd)
-  | f + 1, taken, c =>
-    let code := getCode (α c)
-    if code == 1 then true
-    else if code ≠ 0 && c.high < 65536 && taken + potOfF ws code c ≤ bnd then true
-    else match step rule c with
-      | none => taken + 1 ≤ bnd
-      | some d => checkSimPot rule α getCode ws bnd f (taken + 1) d
-
-lemma checkSimPot_sound {rule : ℕ} {α : Config → ℕ} {getCode : ℕ → ℕ} {ws : List (ℕ × ℕ × ℕ × ℕ)}
-    (hD : ∀ c, getCode (α c) = 1 → ∀ k, ¬ Runs rule c k none)
-    (hPot : ∀ c, getCode (α c) ≠ 0 → ∀ k, Runs rule c k none → k ≤ potOf ws (getCode (α c)) c)
-    {bnd : ℕ} :
-    ∀ (f taken : ℕ) (c : Config) (k : ℕ),
-      checkSimPot rule α getCode ws bnd f taken c = true →
-      Runs rule c k none → taken + k ≤ bnd := by
-  intro f
-  induction f with
-  | zero =>
-    intro taken c k hchk hrun
-    simp only [checkSimPot, Bool.or_eq_true, beq_iff_eq, Bool.and_eq_true, decide_eq_true_eq] at hchk
-    rcases hchk with h1 | ⟨⟨hnz, hlt⟩, hle⟩
-    · exact False.elim (hD c h1 k hrun)
-    · rw [potOfF_eq ws _ hlt] at hle
-      have := hPot c hnz k hrun; omega
-  | succ f' ih =>
-    intro taken c k hchk hrun
-    unfold checkSimPot at hchk
-    by_cases h1 : getCode (α c) = 1
-    · exact False.elim (hD c h1 k hrun)
-    · have h1b : (getCode (α c) == 1) = false := beq_false_of_ne h1
-      simp only [h1b, Bool.false_eq_true, ↓reduceIte] at hchk
-      by_cases hok : (decide (getCode (α c) ≠ 0) && decide (c.high < 65536) &&
-          decide (taken + potOfF ws (getCode (α c)) c ≤ bnd)) = true
-      · simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
-        rw [potOfF_eq ws _ hok.1.2] at hok
-        have := hPot c hok.1.1 k hrun; omega
-      · simp only [Bool.not_eq_true] at hok
-        simp only [hok, Bool.false_eq_true, ↓reduceIte] at hchk
-        cases hs : step rule c with
-        | none =>
-          rw [hs] at hchk
-          simp only [decide_eq_true_eq] at hchk
-          have := Runs.det_halt hrun (hs ▸ Runs.one _); omega
-        | some d =>
-          rw [hs] at hchk
-          obtain ⟨k', hk', hr'⟩ := Runs.split (hs ▸ Runs.one _) hrun
-          have := ih (taken + 1) d k' hchk hr'
-          omega
-
-def checkSmall4Pot (rule : ℕ) (α : Config → ℕ) (getCode : ℕ → ℕ) (ws : List (ℕ × ℕ × ℕ × ℕ)) : Bool :=
-  let chk (x bnd : ℕ) : Bool := checkSimPot rule α getCode ws bnd 5 0 ⟨false, [], x⟩
-  chk 0 17 && chk 1 17 && chk 2 31 && chk 3 31 &&
-  chk 4 49 && chk 5 49 && chk 6 49 && chk 7 49 &&
-  chk 8 71 && chk 9 71 && chk 10 71 && chk 11 71 &&
-  chk 12 71 && chk 13 71 && chk 14 71 && chk 15 71
-
-lemma checkSmall4Pot_sound {rule : ℕ} {α : Config → ℕ} {getCode : ℕ → ℕ} {ws : List (ℕ × ℕ × ℕ × ℕ)}
-    (hD : ∀ c, getCode (α c) = 1 → ∀ k, ¬ Runs rule c k none)
-    (hPot : ∀ c, getCode (α c) ≠ 0 → ∀ k, Runs rule c k none → k ≤ potOf ws (getCode (α c)) c)
-    (hchk : checkSmall4Pot rule α getCode ws = true)
-    {n input k : ℕ} (hn : 0 < n) (hn4 : n < 5) (hf : fits n input)
-    (hrun : Runs rule ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  unfold checkSmall4Pot at hchk
-  simp only [Bool.and_eq_true] at hchk
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨c0, c1⟩, c2⟩, c3⟩, c4⟩, c5⟩, c6⟩, c7⟩, c8⟩, c9⟩, c10⟩, c11⟩, c12⟩, c13⟩, c14⟩, c15⟩ := hchk
-  rcases hf with ⟨hlo, hhi⟩
-  interval_cases n
-  · interval_cases input
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 0⟩ k c0 hrun
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 1⟩ k c1 hrun
-  · have : 2 ≤ input := by rcases hlo with h | h <;> omega
-    interval_cases input
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 2⟩ k c2 hrun
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 3⟩ k c3 hrun
-  · have : 4 ≤ input := by rcases hlo with h | h <;> omega
-    interval_cases input
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 4⟩ k c4 hrun
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 5⟩ k c5 hrun
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 6⟩ k c6 hrun
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 7⟩ k c7 hrun
-  · have : 8 ≤ input := by rcases hlo with h | h <;> omega
-    interval_cases input
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 8⟩ k c8 hrun
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 9⟩ k c9 hrun
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 10⟩ k c10 hrun
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 11⟩ k c11 hrun
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 12⟩ k c12 hrun
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 13⟩ k c13 hrun
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 14⟩ k c14 hrun
-    · simpa [bound] using checkSimPot_sound hD hPot 5 0 ⟨false, [], 15⟩ k c15 hrun
-
-/-! ### Decoding, `hClass`, and Pop Lemmas -/
-
-lemma trDigit_eq_predec (rule : ℕ) (sb : Bool) (rd : ℕ) (hrd : rd < 2) :
-    trDigit rule sb rd =
-      if sb then (if rd == 0 then rule % 8 else (rule / 8) % 8)
-      else (if rd == 0 then (rule / 64) % 8 else (rule / 512) % 8) := by
-  cases sb <;> interval_cases rd <;> simp [trDigit]
-
-lemma trWrite_toNat_eq (rule : ℕ) (sb : Bool) (rd : ℕ) :
-    (trWrite rule sb rd).toNat = if 2 ≤ trDigit rule sb rd % 4 then 1 else 0 := by
-  unfold trWrite; by_cases h : 2 ≤ trDigit rule sb rd % 4 <;> simp [h]
-
-lemma trStateB_if_eq (rule : ℕ) (sb : Bool) (rd M : ℕ) :
-    (if trStateB rule sb rd then M else 0) = if 4 ≤ trDigit rule sb rd then M else 0 := by
-  unfold trStateB; by_cases h : 4 ≤ trDigit rule sb rd <;> simp [h]
-
-lemma hClass4_lt4 (h : ℕ) : hClass4 h < 4 := by
-  unfold hClass4; split_ifs <;> omega
-
-lemma hClass8_lt8 (h : ℕ) : hClass8 h < 8 := by
-  unfold hClass8; split_ifs <;> omega
-
-lemma hClass4_div2 (h : ℕ) :
-    (hClass4 h < 2 → hClass4 (h / 2) = 0) ∧
-    (¬ hClass4 h < 2 → hClass4 (h / 2) = 1 ∨ hClass4 (h / 2) = 2 ∨ hClass4 (h / 2) = 3) := by
-  unfold hClass4
-  constructor
-  · intro hlt; split_ifs at hlt ⊢ <;> omega
-  · intro hge; split_ifs at hge ⊢ <;> omega
-
-lemma hClass8_div2 (h : ℕ) :
-    (hClass8 h < 2 → hClass8 (h / 2) = 0) ∧
-    (¬ hClass8 h < 2 → hClass8 h < 4 → hClass8 (h / 2) = 1) ∧
-    (¬ hClass8 h < 4 →
-      let q := (hClass8 h - 4) / 2
-      hClass8 (h / 2) = 2 + q ∨ hClass8 (h / 2) = 4 + q ∨ hClass8 (h / 2) = 6 + q) := by
-  unfold hClass8
-  refine ⟨?_, ?_, ?_⟩
-  · intro hlt; split_ifs at hlt ⊢ <;> omega
-  · intro h1 h2; split_ifs at h1 h2 ⊢ <;> omega
-  · intro h4
-    have hh4 : 4 ≤ h := by split_ifs at h4 <;> omega
-    have hhc : (if h < 4 then h else 4 + h % 4) = 4 + h % 4 := if_neg (by omega)
-    rw [hhc]
-    have hq : (4 + h % 4 - 4) / 2 = (h / 2) % 2 := by omega
-    rw [hq]
-    by_cases hd : h / 2 < 4
-    · rw [if_pos hd]; left; omega
-    · rw [if_neg hd]; right; omega
-
-lemma hIn_d0_eq4 (h : ℕ) :
-    (if hClass4 h == 0 then 1 else if hClass4 h == 1 then 2 else hClass4 h % 2) =
-    (if h < 2 then (if h = 0 then 1 else 2) else h % 2) := by
-  unfold hClass4; simp only [beq_iff_eq]; split_ifs <;> omega
-
-lemma hIn_d0_eq8 (h : ℕ) :
-    (if hClass8 h == 0 then 1 else if hClass8 h == 1 then 2 else hClass8 h % 2) =
-    (if h < 2 then (if h = 0 then 1 else 2) else h % 2) := by
-  unfold hClass8; simp only [beq_iff_eq]; split_ifs <;> omega
-
-lemma lClass9_eq0_iff (L : List Bool) : lClass9 L = 0 ↔ L = [] := by
-  cases L <;> simp [lClass9]
-
-lemma lClass9_pop (b : Bool) (L : List Bool) :
-    let lc := lClass9 (b :: L)
-    lc ≠ 0 ∧ (lc - 1) / 4 = b.toNat ∧ (lc - 1) % 4 = lClass4 L ∧
-    (lClass4 L = 0 → lClass9 L = 0) ∧
-    (lClass4 L = 1 → lClass9 L = 1 ∨ lClass9 L = 2) ∧
-    (lClass4 L = 2 → lClass9 L = 5 ∨ lClass9 L = 7) ∧
-    (lClass4 L = 3 → lClass9 L = 3 ∨ lClass9 L = 4 ∨ lClass9 L = 6 ∨ lClass9 L = 8) := by
-  have hlt := lClass4_lt4 L
-  simp only [lClass9]
-  refine ⟨by omega, by cases b <;> simp <;> omega, by cases b <;> simp <;> omega, ?_, ?_, ?_, ?_⟩
-  · intro h0; rw [lClass4_eq0_iff] at h0; subst h0; rfl
-  · intro h1
-    cases L with
-    | nil => simp [lClass4] at h1
-    | cons x xs =>
-      have ⟨hx, hxs⟩ := (lClass4_pop x xs).1 h1
-      subst hx; simp only [Bool.toNat_false, mul_zero, add_zero]; omega
-  · intro h2
-    cases L with
-    | nil => simp [lClass4] at h2
-    | cons x xs =>
-      have ⟨hx, hxs⟩ := (lClass4_pop x xs).2.1 h2
-      subst hx; simp only [Bool.toNat_true, mul_one]; omega
-  · intro h3
-    cases L with
-    | nil => simp [lClass4] at h3
-    | cons x xs =>
-      rcases (lClass4_pop x xs).2.2 h3 with ⟨hx, hxs⟩ | ⟨hx, hxs⟩
-      · subst hx; simp only [Bool.toNat_false, mul_zero, add_zero]; omega
-      · subst hx; simp only [Bool.toNat_true, mul_one]; omega
-
-lemma lClass39_eq0_iff (L : List Bool) : lClass39 L = 0 ↔ L = [] := by
-  match L with
-  | [] => simp [lClass39]
-  | [_] => simp [lClass39]
-  | [_, _] => simp [lClass39]
-  | _ :: _ :: _ :: _ => simp [lClass39]
-
-lemma lClass39_pop (b : Bool) (L : List Bool) :
-    let lc := lClass39 (b :: L)
-    lc ≠ 0 ∧
-    (lc ≤ 2 → lc - 1 = b.toNat ∧ lClass39 L = 0) ∧
-    (¬ lc ≤ 2 → lc ≤ 6 → (lc - 3) / 2 = b.toNat ∧ lClass39 L = 1 + (lc - 3) % 2) ∧
-    (¬ lc ≤ 6 →
-      let y := lc - 7; let t1 := y / 16; let t2 := (y / 8) % 2; let mid := (y / 2) % 4; let bot := y % 2
-      t1 = b.toNat ∧
-      (mid = 0 → lClass39 L = 3 + t2 * 2 + bot) ∧
-      (mid = 1 → lClass39 L = 7 + t2 * 16 + bot ∨ lClass39 L = 7 + t2 * 16 + 2 + bot) ∧
-      (mid = 2 → lClass39 L = 7 + t2 * 16 + 8 + bot ∨ lClass39 L = 7 + t2 * 16 + 12 + bot) ∧
-      (mid = 3 → lClass39 L = 7 + t2 * 16 + 4 + bot ∨ lClass39 L = 7 + t2 * 16 + 6 + bot ∨
-                 lClass39 L = 7 + t2 * 16 + 10 + bot ∨ lClass39 L = 7 + t2 * 16 + 14 + bot)) := by
-  match L with
-  | [] =>
-    cases b <;> simp [lClass39]
-  | [b2] =>
-    cases b <;> cases b2 <;> simp [lClass39]
-  | [b2, b3] =>
-    cases b <;> cases b2 <;> cases b3 <;> simp [lClass39, splitLast, lClass4]
-  | b2 :: b3 :: b4 :: rest =>
-    simp only [lClass39, splitLast]
-    set p := splitLast b4 rest
-    have hlt := lClass4_lt4 (b3 :: p.1)
-    have hlt2 := lClass4_lt4 p.1
-    have hnz : lClass4 (b3 :: p.1) ≠ 0 := by intro h0; rw [lClass4_eq0_iff] at h0; cases h0
-    have hpop := lClass4_pop b3 p.1
-    have hbig : ¬ (7 + b.toNat * 16 + b2.toNat * 8 + lClass4 (b3 :: p.1) * 2 + p.2.toNat ≤ 6) := by omega
-    refine ⟨by omega, fun h => by omega, fun _ h => by omega, fun _ => ?_⟩
-    have hy : 7 + b.toNat * 16 + b2.toNat * 8 + lClass4 (b3 :: p.1) * 2 + p.2.toNat - 7 =
-        b.toNat * 16 + b2.toNat * 8 + lClass4 (b3 :: p.1) * 2 + p.2.toNat := by omega
-    have ht1 : (b.toNat * 16 + b2.toNat * 8 + lClass4 (b3 :: p.1) * 2 + p.2.toNat) / 16 = b.toNat := by
-      cases b <;> cases b2 <;> cases p.2 <;> simp <;> omega
-    have ht2 : (b.toNat * 16 + b2.toNat * 8 + lClass4 (b3 :: p.1) * 2 + p.2.toNat) / 8 % 2 = b2.toNat := by
-      cases b <;> cases b2 <;> cases p.2 <;> simp <;> omega
-    have hmid : (b.toNat * 16 + b2.toNat * 8 + lClass4 (b3 :: p.1) * 2 + p.2.toNat) / 2 % 4 = lClass4 (b3 :: p.1) := by
-      cases b <;> cases b2 <;> cases p.2 <;> simp <;> omega
-    have hbot : (b.toNat * 16 + b2.toNat * 8 + lClass4 (b3 :: p.1) * 2 + p.2.toNat) % 2 = p.2.toNat := by
-      cases b <;> cases b2 <;> cases p.2 <;> simp <;> omega
-    rw [hy, ht1, ht2, hmid, hbot]
-    refine ⟨rfl, fun h0 => False.elim (hnz h0), ?_, ?_, ?_⟩
-    · intro h1
-      have ⟨hb3, hp1⟩ := hpop.1 h1; subst hb3
-      simp only [Bool.toNat_false, zero_mul, add_zero]
-      rcases hp1 with h | h <;> simp [h]
-    · intro h2
-      have ⟨hb3, hp1⟩ := hpop.2.1 h2; subst hb3
-      simp only [Bool.toNat_true, one_mul]
-      rcases hp1 with h | h <;> simp [h]
-    · intro h3
-      rcases hpop.2.2 h3 with ⟨hb3, hp1⟩ | ⟨hb3, hp1⟩
-      · subst hb3; simp only [Bool.toNat_false, zero_mul, add_zero]
-        rcases hp1 with h | h <;> simp [h]
-      · subst hb3; simp only [Bool.toNat_true, one_mul]
-        rcases hp1 with h | h <;> simp [h]
-
-/-! ### Checker 1: `checkNever32` (248 rules) -/
-
-def checkNever32State (dB0 dB1 dA0 dA1 m0 m1 s : ℕ) : Bool :=
-  if !bit32 m0 m1 s then true else
-  let sb := 16 ≤ s; let lc := (s / 4) % 4; let hc := s % 4
-  let d := if sb then (if hc % 2 == 0 then dB0 else dB1) else (if hc % 2 == 0 then dA0 else dA1)
-  let nb := if 4 ≤ d then 16 else 0
-  let w := if 2 ≤ d % 4 then 1 else 0
-  if d % 2 == 1 then
-    if lc == 0 then false
-    else if lc == 1 then
-      let nh := hOut4N hc w 0
-      bit32 m0 m1 (nb + nh) && bit32 m0 m1 (nb + 4 + nh)
-    else if lc == 2 then
-      let nh := hOut4N hc w 1
-      bit32 m0 m1 (nb + nh) && bit32 m0 m1 (nb + 8 + nh)
-    else
-      let nh0 := hOut4N hc w 0; let nh1 := hOut4N hc w 1
-      bit32 m0 m1 (nb + 8 + nh0) && bit32 m0 m1 (nb + 12 + nh0) &&
-      bit32 m0 m1 (nb + 4 + nh1) && bit32 m0 m1 (nb + 12 + nh1)
-  else
-    let nlc := if lc == 0 then (if w == 1 then 2 else 1) else if lc == 1 then (if w == 1 then 3 else 1) else if lc == 2 then (if w == 1 then 2 else 3) else 3
-    if hc < 2 then bit32 m0 m1 (nb + nlc * 4)
-    else bit32 m0 m1 (nb + nlc * 4 + 1) && bit32 m0 m1 (nb + nlc * 4 + 2) && bit32 m0 m1 (nb + nlc * 4 + 3)
-
-def checkNever32Loop (dB0 dB1 dA0 dA1 m0 m1 : ℕ) : ℕ → Bool
-  | 0 => true
-  | s + 1 => checkNever32State dB0 dB1 dA0 dA1 m0 m1 s && checkNever32Loop dB0 dB1 dA0 dA1 m0 m1 s
-
-def checkNever32 (p : ℕ × ℕ × ℕ) : Bool :=
-  let (rule, m0, m1) := p
-  let dB0 := rule % 8; let dB1 := (rule / 8) % 8; let dA0 := (rule / 64) % 8; let dA1 := (rule / 512) % 8
-  bit32 m0 m1 0 && bit32 m0 m1 1 && bit32 m0 m1 2 && bit32 m0 m1 3 &&
-  checkNever32Loop dB0 dB1 dA0 dA1 m0 m1 32
-
-lemma checkNever32Loop_sound {dB0 dB1 dA0 dA1 m0 m1 : ℕ} :
-    ∀ k, checkNever32Loop dB0 dB1 dA0 dA1 m0 m1 k = true →
-      ∀ s < k, checkNever32State dB0 dB1 dA0 dA1 m0 m1 s = true := by
-  intro k
-  induction k with
-  | zero => intro _ _ hs; omega
-  | succ k' ih =>
-    intro h s hs
-    simp only [checkNever32Loop, Bool.and_eq_true] at h
-    by_cases heq : s = k'
-    · subst heq; exact h.1
-    · exact ih h.2 s (by omega)
-
-lemma α32_parts (c : Config) :
-    α32 c < 32 ∧
-    (16 ≤ α32 c ↔ c.stateB = true) ∧
-    (α32 c / 4) % 4 = lClass4 c.lower ∧
-    α32 c % 4 = hClass4 c.high := by
-  have h1 := lClass4_lt4 c.lower
-  have h2 := hClass4_lt4 c.high
-  unfold α32
-  cases c.stateB <;> simp <;> omega
-
-lemma checkNever32_sound {rule m0 m1 : ℕ} (hchk : checkNever32 (rule, m0, m1) = true)
-    {input k : ℕ} (hrun : Runs rule ⟨false, [], input⟩ k none) : False := by
-  simp only [checkNever32, Bool.and_eq_true] at hchk
-  obtain ⟨⟨⟨⟨hb0, hb1⟩, hb2⟩, hb3⟩, hloop⟩ := hchk
-  refine Runs.never_halts (fun c => bit32 m0 m1 (α32 c) = true) ?_ ?_ hrun
-  · intro c hc
-    have ⟨hlt, hsb, hlc, hhc⟩ := α32_parts c
-    have hst := checkNever32Loop_sound 32 hloop (α32 c) hlt
-    unfold checkNever32State at hst
-    simp only [hc, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hst
-    have hsb' : decide (16 ≤ α32 c) = c.stateB := by
-      cases hs : c.stateB <;> simp [hs] at hsb ⊢ <;> omega
-    have hmod2 : α32 c % 4 % 2 = c.high % 2 := by rw [hhc, hClass4_mod2]
-    have hd : (if 16 ≤ α32 c then (if α32 c % 4 % 2 == 0 then rule % 8 else rule / 8 % 8)
-               else (if α32 c % 4 % 2 == 0 then rule / 64 % 8 else rule / 512 % 8)) =
-               trDigit rule c.stateB (c.high % 2) := by
-      rw [trDigit_eq_predec rule c.stateB (c.high % 2) (Nat.mod_lt _ (by norm_num)), hmod2]
-      cases hs : c.stateB <;> simp [hs] at hsb ⊢ <;> omega
-    simp only [hlc, hhc] at hst
-    have hd' : (if 16 ≤ α32 c then (if hClass4 c.high % 2 == 0 then rule % 8 else rule / 8 % 8)
-                else (if hClass4 c.high % 2 == 0 then rule / 64 % 8 else rule / 512 % 8)) =
-                trDigit rule c.stateB (c.high % 2) := by rwa [← hhc]
-    have hnb : (if 4 ≤ trDigit rule c.stateB (c.high % 2) then 16 else 0) =
-               (if trStateB rule c.stateB (c.high % 2) then 16 else 0) :=
-      (trStateB_if_eq rule c.stateB (c.high % 2) 16).symm
-    have hw : (if 2 ≤ trDigit rule c.stateB (c.high % 2) % 4 then 1 else 0) =
-              (trWrite rule c.stateB (c.high % 2)).toNat :=
-      (trWrite_toNat_eq rule c.stateB (c.high % 2)).symm
-    rw [step_eq_if]
-    by_cases hout : trOut rule c.stateB (c.high % 2) = true
-    · have hd1 : (trDigit rule c.stateB (c.high % 2) % 2 == 1) = true := by
-        unfold trOut at hout; simpa using hout
-      rw [if_pos hout]
-      simp only [hd', hd1, ↓reduceIte, hnb, hw] at hst
-      cases hL : c.lower with
-      | nil =>
-        rw [hL] at hst; simp [lClass4] at hst
-      | cons b L =>
-        refine ⟨⟨trStateB rule c.stateB (c.high % 2), L,
-          2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat⟩, rfl, ?_⟩
-        rw [hL] at hst
-        have hpop := lClass4_pop b L
-        have hnz : lClass4 (b :: L) ≠ 0 := by intro h0; rw [lClass4_eq0_iff] at h0; cases h0
-        have hltL := lClass4_lt4 (b :: L)
-        have hnh := (hOut_deltas c.high (trWrite rule c.stateB (c.high % 2)) b).1
-        have hnhN : hOut4N (hClass4 c.high) (trWrite rule c.stateB (c.high % 2)).toNat b.toNat =
-            hClass4 (2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat) := by
-          simpa [hOut4N, hOut4] using hnh
-        have hαd : α32 ⟨trStateB rule c.stateB (c.high % 2), L,
-            2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat⟩ =
-            (if trStateB rule c.stateB (c.high % 2) then 16 else 0) + lClass4 L * 4 +
-            hClass4 (2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat) := rfl
-        rw [hαd, ← hnhN]
-        have hlc_cases : lClass4 (b :: L) = 0 ∨ lClass4 (b :: L) = 1 ∨ lClass4 (b :: L) = 2 ∨ lClass4 (b :: L) = 3 := by omega
-        rcases hlc_cases with hlc_v | hlc_v | hlc_v | hlc_v
-        · exact False.elim (hnz hlc_v)
-        · have ⟨hb, hL'⟩ := hpop.1 hlc_v; subst hb
-          simp only [hlc_v, Bool.toNat_false, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hst ⊢
-          rcases hL' with h | h
-          · rw [h]; simpa using hst.1
-          · rw [h]; simpa using hst.2
-        · have ⟨hb, hL'⟩ := hpop.2.1 hlc_v; subst hb
-          simp only [hlc_v, Bool.toNat_true, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hst ⊢
-          rcases hL' with h | h
-          · rw [h]; simpa using hst.1
-          · rw [h]; simpa using hst.2
-        · simp only [hlc_v, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hst
-          rcases hpop.2.2 hlc_v with ⟨hb, hL'⟩ | ⟨hb, hL'⟩
-          · subst hb; simp only [Bool.toNat_false]
-            rcases hL' with h | h
-            · rw [h]; simpa using hst.1.1.1
-            · rw [h]; simpa using hst.1.1.2
-          · subst hb; simp only [Bool.toNat_true]
-            rcases hL' with h | h
-            · rw [h]; simpa using hst.1.2
-            · rw [h]; simpa using hst.2
-    · have hd0 : (trDigit rule c.stateB (c.high % 2) % 2 == 1) = false := by
-        unfold trOut at hout; simp at hout ⊢; omega
-      rw [if_neg hout]
-      simp only [hd', hd0, Bool.false_eq_true, ↓reduceIte, hnb, hw] at hst
-      refine ⟨_, rfl, ?_⟩
-      unfold α32; simp only [lClass4_push]
-      have hdiv := hClass4_div2 c.high
-      by_cases hhlt : hClass4 c.high < 2
-      · simp only [hhlt, ↓reduceIte] at hst
-        rw [hdiv.1 hhlt, add_zero]; exact hst
-      · simp only [hhlt, ↓reduceIte, Bool.and_eq_true] at hst
-        rcases hdiv.2 hhlt with h1 | h2 | h3
-        · rw [h1]; exact hst.1.1
-        · rw [h2]; exact hst.1.2
-        · rw [h3]; exact hst.2
-  · unfold α32; simp only [Bool.false_eq_true, ↓reduceIte, lClass4, List.isEmpty_nil, zero_mul, zero_add]
-    have := hClass4_lt4 input
-    interval_cases hClass4 input <;> assumption
-
-/-! ### Generic Potential Soundness + Checkers 2, 3, 4 (`checkPot32`, `checkPot144`, `checkPot624`) -/
-
-lemma potOf_ge_cs (ws : List (ℕ × ℕ × ℕ × ℕ)) (code : ℕ) (c : Config) :
-    (code - 2) / 8 ≤ potOf ws code c := by
-  unfold potOf; dsimp only; omega
-
-lemma checkPot_generic_sound {rule : ℕ} {α : Config → ℕ} {getCode : ℕ → ℕ}
-    {ok5 : Bool} {ws : List (ℕ × ℕ × ℕ × ℕ)}
-    (hstep : ∀ c, getCode (α c) ≠ 0 →
-      (step rule c = none → getCode (α c) ≠ 1 ∧ 1 ≤ potOf ws (getCode (α c)) c) ∧
-      (∀ d, step rule c = some d →
-        getCode (α d) ≠ 0 ∧
-        (getCode (α c) = 1 → getCode (α d) = 1) ∧
-        (getCode (α c) ≠ 1 → getCode (α d) ≠ 1 →
-          potOf ws (getCode (α d)) d + 1 ≤ potOf ws (getCode (α c)) c)))
-    (hinit : ∀ input, checkInitCode ok5 ws (getCode (α ⟨false, [], input⟩)) = true)
-    (hsmall : ok5 = true → checkSmall4Pot rule α getCode ws = true)
-    {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs rule ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  have hD_step : ∀ c, getCode (α c) = 1 → ∃ d, step rule c = some d ∧ getCode (α d) = 1 := by
-    intro c hc1
-    have hnz : getCode (α c) ≠ 0 := by omega
-    cases hs : step rule c with
-    | none => exact False.elim (((hstep c hnz).1 hs).1 hc1)
-    | some d => exact ⟨d, rfl, ((hstep c hnz).2 d hs).2.1 hc1⟩
-  have hD : ∀ c, getCode (α c) = 1 → ∀ t, ¬ Runs rule c t none :=
-    fun c hc1 t hr => Runs.never_halts (fun x => getCode (α x) = 1) hD_step hc1 hr
-  have hPot : ∀ c, getCode (α c) ≠ 0 → ∀ t, Runs rule c t none → t ≤ potOf ws (getCode (α c)) c := by
-    intro c hnz t hr
-    refine Runs.potential (fun x => getCode (α x) ≠ 0) (fun x => getCode (α x) = 1)
-      (fun x => potOf ws (getCode (α x)) x) hD_step ?_ hnz hr
-    intro x hx hnot1
-    refine ⟨fun hnone => ((hstep x hx).1 hnone).2, fun d hd => ?_⟩
-    obtain ⟨hdnz, _, hdec⟩ := (hstep x hx).2 d hd
-    refine ⟨hdnz, ?_⟩
-    by_cases hd1 : getCode (α d) = 1
-    · exact Or.inl hd1
-    · exact Or.inr (hdec hnot1 hd1)
-  by_cases h5 : ok5 = true ∧ n < 5
-  · exact checkSmall4Pot_sound hD hPot (hsmall h5.1) hn h5.2 hf hrun
-  · have hge5 : ok5 = true → 5 ≤ n := by intro hok; by_contra h; exact h5 ⟨hok, by omega⟩
-    obtain ⟨hnz, hle⟩ := checkInitCode_sound hn hge5 hf (hinit input)
-    by_cases h1 : getCode (α ⟨false, [], input⟩) = 1
-    · exact False.elim (hD _ h1 k hrun)
-    · exact (hPot _ hnz k hrun).trans (hle h1)
-
-/-! ### Checker 2: `checkPot32` (925 rules) -/
-
-def checkPot32State (dB0 dB1 dA0 dA1 : ℕ) (ws : List (ℕ × ℕ × ℕ × ℕ)) (c0 c1 s : ℕ) : Bool :=
-  let code := get32Code c0 c1 s
-  if code == 0 then true else
-  let sb := 16 ≤ s; let lc := (s / 4) % 4; let hc := s % 4
-  let d := if sb then (if hc % 2 == 0 then dB0 else dB1) else (if hc % 2 == 0 then dA0 else dA1)
-  let nb := if 4 ≤ d then 16 else 0
-  let w := if 2 ≤ d % 4 then 1 else 0
-  if d % 2 == 1 then
-    if lc == 0 then (code ≠ 1) && (1 ≤ (code - 2) / 8)
-    else if lc == 1 then
-      let (nhc, d0, d1) := hOut4 hc w 0
-      checkEdge ws code (get32Code c0 c1 (nb + nhc)) d0 d1 0 1 &&
-      checkEdge ws code (get32Code c0 c1 (nb + 4 + nhc)) d0 d1 0 1
-    else if lc == 2 then
-      let (nhc, d0, d1) := hOut4 hc w 1
-      checkEdge ws code (get32Code c0 c1 (nb + nhc)) d0 d1 1 0 &&
-      checkEdge ws code (get32Code c0 c1 (nb + 8 + nhc)) d0 d1 1 0
-    else
-      let (nh0, d00, d01) := hOut4 hc w 0; let (nh1, d10, d11) := hOut4 hc w 1
-      checkEdge ws code (get32Code c0 c1 (nb + 8 + nh0)) d00 d01 0 1 &&
-      checkEdge ws code (get32Code c0 c1 (nb + 12 + nh0)) d00 d01 0 1 &&
-      checkEdge ws code (get32Code c0 c1 (nb + 4 + nh1)) d10 d11 1 0 &&
-      checkEdge ws code (get32Code c0 c1 (nb + 12 + nh1)) d10 d11 1 0
-  else
-    let nlc := if lc == 0 then (if w == 1 then 2 else 1) else if lc == 1 then (if w == 1 then 3 else 1) else if lc == 2 then (if w == 1 then 2 else 3) else 3
-    let d0 := if hc == 0 then 1 else if hc == 1 then 2 else hc % 2
-    let d1 := 1 - hc % 2; let d2 := 1 + (1 - w); let d3 := 1 + w
-    if hc < 2 then checkEdge ws code (get32Code c0 c1 (nb + nlc * 4)) d0 d1 d2 d3
-    else
-      checkEdge ws code (get32Code c0 c1 (nb + nlc * 4 + 1)) d0 d1 d2 d3 &&
-      checkEdge ws code (get32Code c0 c1 (nb + nlc * 4 + 2)) d0 d1 d2 d3 &&
-      checkEdge ws code (get32Code c0 c1 (nb + nlc * 4 + 3)) d0 d1 d2 d3
-
-def checkPot32Loop (dB0 dB1 dA0 dA1 : ℕ) (ws : List (ℕ × ℕ × ℕ × ℕ)) (c0 c1 : ℕ) : ℕ → Bool
-  | 0 => true
-  | s + 1 => checkPot32State dB0 dB1 dA0 dA1 ws c0 c1 s && checkPot32Loop dB0 dB1 dA0 dA1 ws c0 c1 s
-
-def checkPot32 (p : ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) : Bool :=
-  let (rule, ok5, ws, c0, c1) := p
-  let dB0 := rule % 8; let dB1 := (rule / 8) % 8; let dA0 := (rule / 64) % 8; let dA1 := (rule / 512) % 8
-  checkWsMono ws &&
-  checkInitCode ok5 ws (get32Code c0 c1 0) && checkInitCode ok5 ws (get32Code c0 c1 1) &&
-  checkInitCode ok5 ws (get32Code c0 c1 2) && checkInitCode ok5 ws (get32Code c0 c1 3) &&
-  checkPot32Loop dB0 dB1 dA0 dA1 ws c0 c1 32 &&
-  (if ok5 then checkSmall4Pot rule α32 (get32Code c0 c1) ws else true)
-
-lemma checkPot32Loop_sound {dB0 dB1 dA0 dA1 : ℕ} {ws : List (ℕ × ℕ × ℕ × ℕ)} {c0 c1 : ℕ} :
-    ∀ k, checkPot32Loop dB0 dB1 dA0 dA1 ws c0 c1 k = true →
-      ∀ s < k, checkPot32State dB0 dB1 dA0 dA1 ws c0 c1 s = true := by
-  intro k
-  induction k with
-  | zero => intro _ _ hs; omega
-  | succ k' ih =>
-    intro h s hs
-    simp only [checkPot32Loop, Bool.and_eq_true] at h
-    by_cases heq : s = k'
-    · subst heq; exact h.1
-    · exact ih h.2 s (by omega)
-
-lemma checkPot32_sound {rule : ℕ} {ok5 : Bool} {ws : List (ℕ × ℕ × ℕ × ℕ)} {c0 c1 : ℕ}
-    (hchk : checkPot32 (rule, ok5, ws, c0, c1) = true)
-    {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs rule ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  simp only [checkPot32, Bool.and_eq_true] at hchk
-  obtain ⟨⟨⟨⟨⟨⟨hmono, hi0⟩, hi1⟩, hi2⟩, hi3⟩, hloop⟩, hsmall⟩ := hchk
-  refine checkPot_generic_sound (α := α32) (getCode := get32Code c0 c1) (ok5 := ok5) (ws := ws) ?_ ?_ ?_ hn hf hrun
-  · intro c hnz
-    have ⟨hlt, hsb, hlc, hhc⟩ := α32_parts c
-    have hst := checkPot32Loop_sound 32 hloop (α32 c) hlt
-    unfold checkPot32State at hst
-    have hnzb : (get32Code c0 c1 (α32 c) == 0) = false := beq_false_of_ne hnz
-    simp only [hnzb, Bool.false_eq_true, ↓reduceIte] at hst
-    have hmod2 : α32 c % 4 % 2 = c.high % 2 := by rw [hhc, hClass4_mod2]
-    have hd : (if 16 ≤ α32 c then (if α32 c % 4 % 2 == 0 then rule % 8 else rule / 8 % 8)
-               else (if α32 c % 4 % 2 == 0 then rule / 64 % 8 else rule / 512 % 8)) =
-               trDigit rule c.stateB (c.high % 2) := by
-      rw [trDigit_eq_predec rule c.stateB (c.high % 2) (Nat.mod_lt _ (by norm_num)), hmod2]
-      cases hs : c.stateB <;> simp [hs] at hsb ⊢ <;> omega
-    simp only [hlc, hhc] at hst
-    have hd' : (if 16 ≤ α32 c then (if hClass4 c.high % 2 == 0 then rule % 8 else rule / 8 % 8)
-                else (if hClass4 c.high % 2 == 0 then rule / 64 % 8 else rule / 512 % 8)) =
-                trDigit rule c.stateB (c.high % 2) := by rwa [← hhc]
-    have hnb : (if 4 ≤ trDigit rule c.stateB (c.high % 2) then 16 else 0) =
-               (if trStateB rule c.stateB (c.high % 2) then 16 else 0) :=
-      (trStateB_if_eq rule c.stateB (c.high % 2) 16).symm
-    have hw : (if 2 ≤ trDigit rule c.stateB (c.high % 2) % 4 then 1 else 0) =
-              (trWrite rule c.stateB (c.high % 2)).toNat :=
-      (trWrite_toNat_eq rule c.stateB (c.high % 2)).symm
-    by_cases hout : trOut rule c.stateB (c.high % 2) = true
-    · have hd1 : (trDigit rule c.stateB (c.high % 2) % 2 == 1) = true := by
-        unfold trOut at hout; simpa using hout
-      simp only [hd', hd1, ↓reduceIte, hnb, hw] at hst
-      cases hL : c.lower with
-      | nil =>
-        have hstep_none : step rule c = none := by rw [step_eq_if, hout, hL]; rfl
-        rw [hL] at hst; simp only [lClass4, List.isEmpty_nil, ↓reduceIte, beq_self_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hst
-        refine ⟨fun _ => ⟨hst.1, (potOf_ge_cs ws _ c).trans' hst.2⟩, fun d hd_eq => by rw [hstep_none] at hd_eq; cases hd_eq⟩
-      | cons b L =>
-        have hstep_some : step rule c = some ⟨trStateB rule c.stateB (c.high % 2), L,
-            2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat⟩ := by
-          rw [step_eq_if, hout, hL]; rfl
-        refine ⟨(fun hn => by rw [hstep_some] at hn; cases hn), fun d hd_eq => ?_⟩
-        rw [hstep_some] at hd_eq; injection hd_eq with hd_eq; subst hd_eq
-        rw [hL] at hst
-        have hpop := lClass4_pop b L
-        have hnzL : lClass4 (b :: L) ≠ 0 := by intro h0; rw [lClass4_eq0_iff] at h0; cases h0
-        have hltL := lClass4_lt4 (b :: L)
-        have ⟨hnh, _, hd0, hd1', _⟩ := hOut_deltas c.high (trWrite rule c.stateB (c.high % 2)) b
-        have ⟨hd2, hd3⟩ := lOut_deltas L b
-        have hedge : checkEdge ws (get32Code c0 c1 (α32 c))
-            (get32Code c0 c1 (α32 ⟨trStateB rule c.stateB (c.high % 2), L,
-              2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat⟩))
-            (hOut4 (hClass4 c.high) (trWrite rule c.stateB (c.high % 2)).toNat b.toNat).2.1
-            (hOut4 (hClass4 c.high) (trWrite rule c.stateB (c.high % 2)).toNat b.toNat).2.2
-            b.toNat (1 - b.toNat) = true := by
-          have hαd : α32 ⟨trStateB rule c.stateB (c.high % 2), L,
-              2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat⟩ =
-              (if trStateB rule c.stateB (c.high % 2) then 16 else 0) + lClass4 L * 4 +
-              hClass4 (2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat) := rfl
-          rw [hαd, ← hnh]
-          have hlc_cases : lClass4 (b :: L) = 0 ∨ lClass4 (b :: L) = 1 ∨ lClass4 (b :: L) = 2 ∨ lClass4 (b :: L) = 3 := by omega
-          rcases hlc_cases with hlc_v | hlc_v | hlc_v | hlc_v
-          · exact False.elim (hnzL hlc_v)
-          · have ⟨hb, hL'⟩ := hpop.1 hlc_v; subst hb
-            simp only [hlc_v, Bool.toNat_false, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hst ⊢
-            rcases hL' with h | h
-            · rw [h]; simpa using hst.1
-            · rw [h]; simpa using hst.2
-          · have ⟨hb, hL'⟩ := hpop.2.1 hlc_v; subst hb
-            simp only [hlc_v, Bool.toNat_true, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hst ⊢
-            rcases hL' with h | h
-            · rw [h]; simpa using hst.1
-            · rw [h]; simpa using hst.2
-          · simp only [hlc_v, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hst
-            rcases hpop.2.2 hlc_v with ⟨hb, hL'⟩ | ⟨hb, hL'⟩
-            · subst hb; simp only [Bool.toNat_false]
-              rcases hL' with h | h
-              · rw [h]; simpa using hst.1.1.1
-              · rw [h]; simpa using hst.1.1.2
-            · subst hb; simp only [Bool.toNat_true]
-              rcases hL' with h | h
-              · rw [h]; simpa using hst.1.2
-              · rw [h]; simpa using hst.2
-        rw [← hL] at hd2 hd3
-        exact checkEdge_sound hmono hedge hd0 hd1' hd2 hd3
-    · have hd0b : (trDigit rule c.stateB (c.high % 2) % 2 == 1) = false := by
-        unfold trOut at hout; simp at hout ⊢; omega
-      simp only [hd', hd0b, Bool.false_eq_true, ↓reduceIte, hnb, hw] at hst
-      have hstep_some : step rule c = some ⟨trStateB rule c.stateB (c.high % 2),
-          trWrite rule c.stateB (c.high % 2) :: c.lower, c.high / 2⟩ := by
-        rw [step_eq_if, if_neg hout]
-      refine ⟨(fun hn => by rw [hstep_some] at hn; cases hn), fun d hd_eq => ?_⟩
-      rw [hstep_some] at hd_eq; injection hd_eq with hd_eq; subst hd_eq
-      have ⟨hd0, hd1'⟩ := hIn_deltas c.high
-      have ⟨hd2, hd3⟩ := lIn_deltas c.lower (trWrite rule c.stateB (c.high % 2))
-      have hd0eq := hIn_d0_eq4 c.high
-      have hdiv := hClass4_div2 c.high
-      have hedge : checkEdge ws (get32Code c0 c1 (α32 c))
-          (get32Code c0 c1 (α32 ⟨trStateB rule c.stateB (c.high % 2),
-            trWrite rule c.stateB (c.high % 2) :: c.lower, c.high / 2⟩))
-          (if c.high < 2 then (if c.high = 0 then 1 else 2) else c.high % 2)
-          (1 - c.high % 2)
-          (1 + (1 - (trWrite rule c.stateB (c.high % 2)).toNat))
-          (1 + (trWrite rule c.stateB (c.high % 2)).toNat) = true := by
-        have hαd : α32 ⟨trStateB rule c.stateB (c.high % 2),
-            trWrite rule c.stateB (c.high % 2) :: c.lower, c.high / 2⟩ =
-            (if trStateB rule c.stateB (c.high % 2) then 16 else 0) +
-            lClass4 (trWrite rule c.stateB (c.high % 2) :: c.lower) * 4 + hClass4 (c.high / 2) := rfl
-        rw [hαd, lClass4_push]
-        rw [hd0eq, hClass4_mod2 c.high] at hst
-        by_cases hhlt : hClass4 c.high < 2
-        · simp only [hhlt, ↓reduceIte] at hst
-          rw [hdiv.1 hhlt, add_zero]; exact hst
-        · simp only [hhlt, ↓reduceIte, Bool.and_eq_true] at hst
-          rcases hdiv.2 hhlt with h1 | h2 | h3
-          · rw [h1]; exact hst.1.1
-          · rw [h2]; exact hst.1.2
-          · rw [h3]; exact hst.2
-      exact checkEdge_sound hmono hedge hd0 hd1' hd2 hd3
-  · intro input
-    unfold α32; simp only [Bool.false_eq_true, ↓reduceIte, lClass4, List.isEmpty_nil, zero_mul, zero_add]
-    have := hClass4_lt4 input
-    interval_cases hClass4 input <;> assumption
-  · intro hok; simpa [hok] using hsmall
-
-/-! ### Checker 3: `checkPot144` (266 rules) -/
-
-def checkState144 (dB0 dB1 dA0 dA1 : ℕ) (ws : List (ℕ × ℕ × ℕ × ℕ)) (t : CTree) (s code : ℕ) : Bool :=
-  let sb := 72 ≤ s; let lc := (s / 8) % 9; let hc := s % 8
-  let d := if sb then (if hc % 2 == 0 then dB0 else dB1) else (if hc % 2 == 0 then dA0 else dA1)
-  let nb := if 4 ≤ d then 72 else 0
-  let w := if 2 ≤ d % 4 then 1 else 0
-  if d % 2 == 1 then
-    if lc == 0 then (code ≠ 1) && (1 ≤ (code - 2) / 8)
-    else
-      let b := (lc - 1) / 4; let tail := (lc - 1) % 4
-      let (nhc, d0, d1) := hOut8 hc w b
-      let d2 := b; let d3 := 1 - b
-      if tail == 0 then checkEdge ws code (t.get 16 (nb + nhc)) d0 d1 d2 d3
-      else if tail == 1 then
-        checkEdge ws code (t.get 16 (nb + 8 + nhc)) d0 d1 d2 d3 &&
-        checkEdge ws code (t.get 16 (nb + 16 + nhc)) d0 d1 d2 d3
-      else if tail == 2 then
-        checkEdge ws code (t.get 16 (nb + 40 + nhc)) d0 d1 d2 d3 &&
-        checkEdge ws code (t.get 16 (nb + 56 + nhc)) d0 d1 d2 d3
-      else
-        checkEdge ws code (t.get 16 (nb + 24 + nhc)) d0 d1 d2 d3 &&
-        checkEdge ws code (t.get 16 (nb + 32 + nhc)) d0 d1 d2 d3 &&
-        checkEdge ws code (t.get 16 (nb + 48 + nhc)) d0 d1 d2 d3 &&
-        checkEdge ws code (t.get 16 (nb + 64 + nhc)) d0 d1 d2 d3
-  else
-    let nlc := if lc == 0 then 1 + 4 * w else
-      let b := (lc - 1) / 4; let tail := (lc - 1) % 4
-      let nt := if tail == 0 then (if b == 1 then 2 else 1) else if tail == 1 then (if b == 1 then 3 else 1) else if tail == 2 then (if b == 1 then 2 else 3) else 3
-      1 + 4 * w + nt
-    let d0 := if hc == 0 then 1 else if hc == 1 then 2 else hc % 2
-    let d1 := 1 - hc % 2; let d2 := 1 + (1 - w); let d3 := 1 + w
-    if hc < 2 then checkEdge ws code (t.get 16 (nb + nlc * 8)) d0 d1 d2 d3
-    else if hc < 4 then checkEdge ws code (t.get 16 (nb + nlc * 8 + 1)) d0 d1 d2 d3
-    else
-      let q := (hc - 4) / 2
-      checkEdge ws code (t.get 16 (nb + nlc * 8 + 2 + q)) d0 d1 d2 d3 &&
-      checkEdge ws code (t.get 16 (nb + nlc * 8 + 4 + q)) d0 d1 d2 d3 &&
-      checkEdge ws code (t.get 16 (nb + nlc * 8 + 6 + q)) d0 d1 d2 d3
-
-def checkPot144 (p : ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) : Bool :=
-  let (rule, ok5, ws, t) := p
-  let dB0 := rule % 8; let dB1 := (rule / 8) % 8; let dA0 := (rule / 64) % 8; let dA1 := (rule / 512) % 8
-  checkWsMono ws &&
-  checkInitCode ok5 ws (t.get 16 0) && checkInitCode ok5 ws (t.get 16 1) &&
-  checkInitCode ok5 ws (t.get 16 2) && checkInitCode ok5 ws (t.get 16 3) &&
-  checkInitCode ok5 ws (t.get 16 4) && checkInitCode ok5 ws (t.get 16 5) &&
-  checkInitCode ok5 ws (t.get 16 6) && checkInitCode ok5 ws (t.get 16 7) &&
-  t.allStates (checkState144 dB0 dB1 dA0 dA1 ws t) 0 16 &&
-  (if ok5 then checkSmall4Pot rule α144 (t.get 16) ws else true)
-
-lemma α144_parts (c : Config) :
-    α144 c < 144 ∧
-    (72 ≤ α144 c ↔ c.stateB = true) ∧
-    (α144 c / 8) % 9 = lClass9 c.lower ∧
-    α144 c % 8 = hClass8 c.high := by
-  have h1 := lClass9_lt9 c.lower
-  have h2 := hClass8_lt8 c.high
-  unfold α144
-  cases c.stateB <;> simp <;> omega
-
-lemma checkPot144_sound {rule : ℕ} {ok5 : Bool} {ws : List (ℕ × ℕ × ℕ × ℕ)} {t : CTree}
-    (hchk : checkPot144 (rule, ok5, ws, t) = true)
-    {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs rule ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  simp only [checkPot144, Bool.and_eq_true] at hchk
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hmono, hi0⟩, hi1⟩, hi2⟩, hi3⟩, hi4⟩, hi5⟩, hi6⟩, hi7⟩, hall⟩, hsmall⟩ := hchk
-  refine checkPot_generic_sound (α := α144) (getCode := t.get 16) (ok5 := ok5) (ws := ws) ?_ ?_ ?_ hn hf hrun
-  · intro c hnz
-    have ⟨hlt, hsb, hlc, hhc⟩ := α144_parts c
-    have hst := CTree.allStates_sound (by omega : α144 c < 16 * 16) hall hnz
-    unfold checkState144 at hst
-    have hmod2 : α144 c % 8 % 2 = c.high % 2 := by rw [hhc, hClass8_mod2]
-    have hd : (if 72 ≤ α144 c then (if α144 c % 8 % 2 == 0 then rule % 8 else rule / 8 % 8)
-               else (if α144 c % 8 % 2 == 0 then rule / 64 % 8 else rule / 512 % 8)) =
-               trDigit rule c.stateB (c.high % 2) := by
-      rw [trDigit_eq_predec rule c.stateB (c.high % 2) (Nat.mod_lt _ (by norm_num)), hmod2]
-      cases hs : c.stateB <;> simp [hs] at hsb ⊢ <;> omega
-    dsimp only at hst
-    simp only [hlc, hhc] at hst
-    have hd' : (if 72 ≤ α144 c then (if hClass8 c.high % 2 == 0 then rule % 8 else rule / 8 % 8)
-                else (if hClass8 c.high % 2 == 0 then rule / 64 % 8 else rule / 512 % 8)) =
-                trDigit rule c.stateB (c.high % 2) := by rwa [← hhc]
-    have hnb : (if 4 ≤ trDigit rule c.stateB (c.high % 2) then 72 else 0) =
-               (if trStateB rule c.stateB (c.high % 2) then 72 else 0) :=
-      (trStateB_if_eq rule c.stateB (c.high % 2) 72).symm
-    have hw : (if 2 ≤ trDigit rule c.stateB (c.high % 2) % 4 then 1 else 0) =
-              (trWrite rule c.stateB (c.high % 2)).toNat :=
-      (trWrite_toNat_eq rule c.stateB (c.high % 2)).symm
-    by_cases hout : trOut rule c.stateB (c.high % 2) = true
-    · have hd1 : (trDigit rule c.stateB (c.high % 2) % 2 == 1) = true := by
-        unfold trOut at hout; simpa using hout
-      simp only [hd', hd1, ↓reduceIte, hnb, hw] at hst
-      cases hL : c.lower with
-      | nil =>
-        have hstep_none : step rule c = none := by rw [step_eq_if, hout, hL]; rfl
-        rw [hL] at hst; simp only [lClass9, beq_self_eq_true, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hst
-        refine ⟨fun _ => ⟨hst.1, (potOf_ge_cs ws _ c).trans' hst.2⟩, fun d hd_eq => by rw [hstep_none] at hd_eq; cases hd_eq⟩
-      | cons b L =>
-        have hstep_some : step rule c = some ⟨trStateB rule c.stateB (c.high % 2), L,
-            2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat⟩ := by
-          rw [step_eq_if, hout, hL]; rfl
-        refine ⟨(fun hn => by rw [hstep_some] at hn; cases hn), fun d hd_eq => ?_⟩
-        rw [hstep_some] at hd_eq; injection hd_eq with hd_eq; subst hd_eq
-        rw [hL] at hst
-        obtain ⟨hnz9, hb_eq, ht_eq, hp0, hp1, hp2, hp3⟩ := lClass9_pop b L
-        have hnz9b : (lClass9 (b :: L) == 0) = false := beq_false_of_ne hnz9
-        simp only [hnz9b, Bool.false_eq_true, ↓reduceIte, hb_eq, ht_eq] at hst
-        have ⟨_, hnh8, hd0, hd1', h84⟩ := hOut_deltas c.high (trWrite rule c.stateB (c.high % 2)) b
-        have hd0' : deltaRel (hZeros c.high) (hZeros (2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat))
-            (hOut8 (hClass8 c.high) (trWrite rule c.stateB (c.high % 2)).toNat b.toNat).2.1 := by rw [h84]; exact hd0
-        have hd1'' : deltaRel (popc c.high) (popc (2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat))
-            (hOut8 (hClass8 c.high) (trWrite rule c.stateB (c.high % 2)).toNat b.toNat).2.2 := by rw [h84]; exact hd1'
-        have ⟨hd2, hd3⟩ := lOut_deltas L b
-        have hedge : checkEdge ws (t.get 16 (α144 c))
-            (t.get 16 (α144 ⟨trStateB rule c.stateB (c.high % 2), L,
-              2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat⟩))
-            (hOut8 (hClass8 c.high) (trWrite rule c.stateB (c.high % 2)).toNat b.toNat).2.1
-            (hOut8 (hClass8 c.high) (trWrite rule c.stateB (c.high % 2)).toNat b.toNat).2.2
-            b.toNat (1 - b.toNat) = true := by
-          have hαd : α144 ⟨trStateB rule c.stateB (c.high % 2), L,
-              2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat⟩ =
-              (if trStateB rule c.stateB (c.high % 2) then 72 else 0) + lClass9 L * 8 +
-              hClass8 (2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat) := rfl
-          rw [hαd, ← hnh8]
-          have hlt4 := lClass4_lt4 L
-          have ht_cases : lClass4 L = 0 ∨ lClass4 L = 1 ∨ lClass4 L = 2 ∨ lClass4 L = 3 := by omega
-          rcases ht_cases with ht | ht | ht | ht
-          · simp only [ht, Nat.reduceBEq, ↓reduceIte] at hst
-            rw [hp0 ht]; simpa using hst
-          · simp only [ht, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hst
-            rcases hp1 ht with h | h
-            · rw [h]; exact hst.1
-            · rw [h]; exact hst.2
-          · simp only [ht, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hst
-            rcases hp2 ht with h | h
-            · rw [h]; exact hst.1
-            · rw [h]; exact hst.2
-          · simp only [ht, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hst
-            rcases hp3 ht with h | h | h | h
-            · rw [h]; exact hst.1.1.1
-            · rw [h]; exact hst.1.1.2
-            · rw [h]; exact hst.1.2
-            · rw [h]; exact hst.2
-        rw [← hL] at hd2 hd3
-        exact checkEdge_sound hmono hedge hd0' hd1'' hd2 hd3
-    · have hd0b : (trDigit rule c.stateB (c.high % 2) % 2 == 1) = false := by
-        unfold trOut at hout; simp at hout ⊢; omega
-      simp only [hd', hd0b, Bool.false_eq_true, ↓reduceIte, hnb, hw] at hst
-      have hstep_some : step rule c = some ⟨trStateB rule c.stateB (c.high % 2),
-          trWrite rule c.stateB (c.high % 2) :: c.lower, c.high / 2⟩ := by
-        rw [step_eq_if, if_neg hout]
-      refine ⟨(fun hn => by rw [hstep_some] at hn; cases hn), fun d hd_eq => ?_⟩
-      rw [hstep_some] at hd_eq; injection hd_eq with hd_eq; subst hd_eq
-      have ⟨hd0, hd1'⟩ := hIn_deltas c.high
-      have ⟨hd2, hd3⟩ := lIn_deltas c.lower (trWrite rule c.stateB (c.high % 2))
-      have hd0eq := hIn_d0_eq8 c.high
-      have hdiv := hClass8_div2 c.high
-      have hedge : checkEdge ws (t.get 16 (α144 c))
-          (t.get 16 (α144 ⟨trStateB rule c.stateB (c.high % 2),
-            trWrite rule c.stateB (c.high % 2) :: c.lower, c.high / 2⟩))
-          (if c.high < 2 then (if c.high = 0 then 1 else 2) else c.high % 2)
-          (1 - c.high % 2)
-          (1 + (1 - (trWrite rule c.stateB (c.high % 2)).toNat))
-          (1 + (trWrite rule c.stateB (c.high % 2)).toNat) = true := by
-        have hαd : α144 ⟨trStateB rule c.stateB (c.high % 2),
-            trWrite rule c.stateB (c.high % 2) :: c.lower, c.high / 2⟩ =
-            (if trStateB rule c.stateB (c.high % 2) then 72 else 0) +
-            lClass9 (trWrite rule c.stateB (c.high % 2) :: c.lower) * 8 + hClass8 (c.high / 2) := rfl
-        rw [hαd, lClass9_push]
-        rw [hd0eq, hClass8_mod2 c.high] at hst
-        by_cases hh2 : hClass8 c.high < 2
-        · simp only [hh2, ↓reduceIte] at hst
-          rw [hdiv.1 hh2, add_zero]; exact hst
-        · by_cases hh4 : hClass8 c.high < 4
-          · simp only [hh2, hh4, ↓reduceIte] at hst
-            rw [hdiv.2.1 hh2 hh4]; exact hst
-          · simp only [hh2, hh4, ↓reduceIte, Bool.and_eq_true] at hst
-            rcases hdiv.2.2 hh4 with h2 | h4 | h6
-            · rw [h2]; simpa [add_assoc] using hst.1.1
-            · rw [h4]; simpa [add_assoc] using hst.1.2
-            · rw [h6]; simpa [add_assoc] using hst.2
-      exact checkEdge_sound hmono hedge hd0 hd1' hd2 hd3
-  · intro input
-    unfold α144; simp only [Bool.false_eq_true, ↓reduceIte, lClass9, zero_mul, zero_add]
-    have := hClass8_lt8 input
-    interval_cases hClass8 input <;> assumption
-  · intro hok; simpa [hok] using hsmall
-
-/-! ### Checker 4: `checkPot624` (18 rules) -/
-
-def checkState624 (dB0 dB1 dA0 dA1 : ℕ) (ws : List (ℕ × ℕ × ℕ × ℕ)) (t : CTree) (s code : ℕ) : Bool :=
-  let sb := 312 ≤ s; let lc := (s / 8) % 39; let hc := s % 8
-  let d := if sb then (if hc % 2 == 0 then dB0 else dB1) else (if hc % 2 == 0 then dA0 else dA1)
-  let nb := if 4 ≤ d then 312 else 0
-  let w := if 2 ≤ d % 4 then 1 else 0
-  if d % 2 == 1 then
-    if lc == 0 then (code ≠ 1) && (1 ≤ (code - 2) / 8)
-    else if lc ≤ 2 then
-      let b := lc - 1; let (nhc, d0, d1) := hOut8 hc w b
-      checkEdge ws code (t.get 64 (nb + nhc)) d0 d1 b (1 - b)
-    else if lc ≤ 6 then
-      let b := (lc - 3) / 2; let b2 := (lc - 3) % 2
-      let (nhc, d0, d1) := hOut8 hc w b
-      checkEdge ws code (t.get 64 (nb + (1 + b2) * 8 + nhc)) d0 d1 b (1 - b)
-    else
-      let y := lc - 7; let t1 := y / 16; let t2 := (y / 8) % 2; let mid := (y / 2) % 4; let bot := y % 2
-      let (nhc, d0, d1) := hOut8 hc w t1; let d2 := t1; let d3 := 1 - t1
-      if mid == 0 then
-        checkEdge ws code (t.get 64 (nb + (3 + t2 * 2 + bot) * 8 + nhc)) d0 d1 d2 d3
-      else if mid == 1 then
-        checkEdge ws code (t.get 64 (nb + (7 + t2 * 16 + bot) * 8 + nhc)) d0 d1 d2 d3 &&
-        checkEdge ws code (t.get 64 (nb + (7 + t2 * 16 + 2 + bot) * 8 + nhc)) d0 d1 d2 d3
-      else if mid == 2 then
-        checkEdge ws code (t.get 64 (nb + (7 + t2 * 16 + 8 + bot) * 8 + nhc)) d0 d1 d2 d3 &&
-        checkEdge ws code (t.get 64 (nb + (7 + t2 * 16 + 12 + bot) * 8 + nhc)) d0 d1 d2 d3
-      else
-        checkEdge ws code (t.get 64 (nb + (7 + t2 * 16 + 4 + bot) * 8 + nhc)) d0 d1 d2 d3 &&
-        checkEdge ws code (t.get 64 (nb + (7 + t2 * 16 + 6 + bot) * 8 + nhc)) d0 d1 d2 d3 &&
-        checkEdge ws code (t.get 64 (nb + (7 + t2 * 16 + 10 + bot) * 8 + nhc)) d0 d1 d2 d3 &&
-        checkEdge ws code (t.get 64 (nb + (7 + t2 * 16 + 14 + bot) * 8 + nhc)) d0 d1 d2 d3
-  else
-    let nlc := if lc == 0 then 1 + w
-      else if lc ≤ 2 then 3 + w * 2 + (lc - 1)
-      else if lc ≤ 6 then 7 + w * 16 + ((lc - 3) / 2) * 8 + (lc - 3) % 2
-      else
-        let y := lc - 7; let t1 := y / 16; let t2 := (y / 8) % 2; let mid := (y / 2) % 4; let bot := y % 2
-        let nmid := if mid == 0 then (if t2 == 1 then 2 else 1) else if mid == 1 then (if t2 == 1 then 3 else 1) else if mid == 2 then (if t2 == 1 then 2 else 3) else 3
-        7 + w * 16 + t1 * 8 + nmid * 2 + bot
-    let d0 := if hc == 0 then 1 else if hc == 1 then 2 else hc % 2
-    let d1 := 1 - hc % 2; let d2 := 1 + (1 - w); let d3 := 1 + w
-    if hc < 2 then checkEdge ws code (t.get 64 (nb + nlc * 8)) d0 d1 d2 d3
-    else if hc < 4 then checkEdge ws code (t.get 64 (nb + nlc * 8 + 1)) d0 d1 d2 d3
-    else
-      let q := (hc - 4) / 2
-      checkEdge ws code (t.get 64 (nb + nlc * 8 + 2 + q)) d0 d1 d2 d3 &&
-      checkEdge ws code (t.get 64 (nb + nlc * 8 + 4 + q)) d0 d1 d2 d3 &&
-      checkEdge ws code (t.get 64 (nb + nlc * 8 + 6 + q)) d0 d1 d2 d3
-
-def checkPot624 (p : ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) : Bool :=
-  let (rule, ok5, ws, t) := p
-  let dB0 := rule % 8; let dB1 := (rule / 8) % 8; let dA0 := (rule / 64) % 8; let dA1 := (rule / 512) % 8
-  checkWsMono ws &&
-  checkInitCode ok5 ws (t.get 64 0) && checkInitCode ok5 ws (t.get 64 1) &&
-  checkInitCode ok5 ws (t.get 64 2) && checkInitCode ok5 ws (t.get 64 3) &&
-  checkInitCode ok5 ws (t.get 64 4) && checkInitCode ok5 ws (t.get 64 5) &&
-  checkInitCode ok5 ws (t.get 64 6) && checkInitCode ok5 ws (t.get 64 7) &&
-  t.allStates (checkState624 dB0 dB1 dA0 dA1 ws t) 0 64 &&
-  (if ok5 then checkSmall4Pot rule α624 (t.get 64) ws else true)
-
-lemma α624_parts (c : Config) :
-    α624 c < 624 ∧
-    (312 ≤ α624 c ↔ c.stateB = true) ∧
-    (α624 c / 8) % 39 = lClass39 c.lower ∧
-    α624 c % 8 = hClass8 c.high := by
-  have h1 := lClass39_lt39 c.lower
-  have h2 := hClass8_lt8 c.high
-  unfold α624
-  cases c.stateB <;> simp <;> omega
-
-lemma checkPot624_sound {rule : ℕ} {ok5 : Bool} {ws : List (ℕ × ℕ × ℕ × ℕ)} {t : CTree}
-    (hchk : checkPot624 (rule, ok5, ws, t) = true)
-    {n input k : ℕ} (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs rule ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  simp only [checkPot624, Bool.and_eq_true] at hchk
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hmono, hi0⟩, hi1⟩, hi2⟩, hi3⟩, hi4⟩, hi5⟩, hi6⟩, hi7⟩, hall⟩, hsmall⟩ := hchk
-  refine checkPot_generic_sound (α := α624) (getCode := t.get 64) (ok5 := ok5) (ws := ws) ?_ ?_ ?_ hn hf hrun
-  · intro c hnz
-    have ⟨hlt, hsb, hlc, hhc⟩ := α624_parts c
-    have hst := CTree.allStates_sound (by omega : α624 c < 64 * 16) hall hnz
-    unfold checkState624 at hst
-    have hmod2 : α624 c % 8 % 2 = c.high % 2 := by rw [hhc, hClass8_mod2]
-    have hd : (if 312 ≤ α624 c then (if α624 c % 8 % 2 == 0 then rule % 8 else rule / 8 % 8)
-               else (if α624 c % 8 % 2 == 0 then rule / 64 % 8 else rule / 512 % 8)) =
-               trDigit rule c.stateB (c.high % 2) := by
-      rw [trDigit_eq_predec rule c.stateB (c.high % 2) (Nat.mod_lt _ (by norm_num)), hmod2]
-      cases hs : c.stateB <;> simp [hs] at hsb ⊢ <;> omega
-    dsimp only at hst
-    simp only [hlc, hhc] at hst
-    have hd' : (if 312 ≤ α624 c then (if hClass8 c.high % 2 == 0 then rule % 8 else rule / 8 % 8)
-                else (if hClass8 c.high % 2 == 0 then rule / 64 % 8 else rule / 512 % 8)) =
-                trDigit rule c.stateB (c.high % 2) := by rwa [← hhc]
-    have hnb : (if 4 ≤ trDigit rule c.stateB (c.high % 2) then 312 else 0) =
-               (if trStateB rule c.stateB (c.high % 2) then 312 else 0) :=
-      (trStateB_if_eq rule c.stateB (c.high % 2) 312).symm
-    have hw : (if 2 ≤ trDigit rule c.stateB (c.high % 2) % 4 then 1 else 0) =
-              (trWrite rule c.stateB (c.high % 2)).toNat :=
-      (trWrite_toNat_eq rule c.stateB (c.high % 2)).symm
-    by_cases hout : trOut rule c.stateB (c.high % 2) = true
-    · have hd1 : (trDigit rule c.stateB (c.high % 2) % 2 == 1) = true := by
-        unfold trOut at hout; simpa using hout
-      simp only [hd', hd1, ↓reduceIte, hnb, hw] at hst
-      cases hL : c.lower with
-      | nil =>
-        have hstep_none : step rule c = none := by rw [step_eq_if, hout, hL]; rfl
-        rw [hL] at hst; simp only [lClass39, beq_self_eq_true, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hst
-        refine ⟨fun _ => ⟨hst.1, (potOf_ge_cs ws _ c).trans' hst.2⟩, fun d hd_eq => by rw [hstep_none] at hd_eq; cases hd_eq⟩
-      | cons b L =>
-        have hstep_some : step rule c = some ⟨trStateB rule c.stateB (c.high % 2), L,
-            2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat⟩ := by
-          rw [step_eq_if, hout, hL]; rfl
-        refine ⟨(fun hn => by rw [hstep_some] at hn; cases hn), fun d hd_eq => ?_⟩
-        rw [hstep_some] at hd_eq; injection hd_eq with hd_eq; subst hd_eq
-        rw [hL] at hst
-        obtain ⟨hnz39, hle2, hle6, hgt6⟩ := lClass39_pop b L
-        have hnz39b : (lClass39 (b :: L) == 0) = false := beq_false_of_ne hnz39
-        simp only [hnz39b, Bool.false_eq_true, ↓reduceIte] at hst
-        have ⟨_, hnh8, hd0, hd1', h84⟩ := hOut_deltas c.high (trWrite rule c.stateB (c.high % 2)) b
-        have hd0' : deltaRel (hZeros c.high) (hZeros (2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat))
-            (hOut8 (hClass8 c.high) (trWrite rule c.stateB (c.high % 2)).toNat b.toNat).2.1 := by rw [h84]; exact hd0
-        have hd1'' : deltaRel (popc c.high) (popc (2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat))
-            (hOut8 (hClass8 c.high) (trWrite rule c.stateB (c.high % 2)).toNat b.toNat).2.2 := by rw [h84]; exact hd1'
-        have ⟨hd2, hd3⟩ := lOut_deltas L b
-        have hedge : checkEdge ws (t.get 64 (α624 c))
-            (t.get 64 (α624 ⟨trStateB rule c.stateB (c.high % 2), L,
-              2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat⟩))
-            (hOut8 (hClass8 c.high) (trWrite rule c.stateB (c.high % 2)).toNat b.toNat).2.1
-            (hOut8 (hClass8 c.high) (trWrite rule c.stateB (c.high % 2)).toNat b.toNat).2.2
-            b.toNat (1 - b.toNat) = true := by
-          have hαd : α624 ⟨trStateB rule c.stateB (c.high % 2), L,
-              2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat⟩ =
-              (if trStateB rule c.stateB (c.high % 2) then 312 else 0) + lClass39 L * 8 +
-              hClass8 (2 * (2 * (c.high / 2) + (trWrite rule c.stateB (c.high % 2)).toNat) + b.toNat) := rfl
-          rw [hαd, ← hnh8]
-          by_cases hc2 : lClass39 (b :: L) ≤ 2
-          · obtain ⟨hb_eq, hL0⟩ := hle2 hc2
-            simp only [hc2, ↓reduceIte, hb_eq] at hst
-            rw [hL0]; simpa using hst
-          · by_cases hc6 : lClass39 (b :: L) ≤ 6
-            · obtain ⟨hb_eq, hL1⟩ := hle6 hc2 hc6
-              simp only [hc2, hc6, ↓reduceIte, hb_eq] at hst
-              rw [hL1]; exact hst
-            · obtain ⟨ht1, hm0, hm1, hm2, hm3⟩ := hgt6 hc6
-              simp only [hc2, hc6, ↓reduceIte, ht1] at hst
-              have hmlt : (lClass39 (b :: L) - 7) / 2 % 4 < 4 := Nat.mod_lt _ (by norm_num)
-              have hm_cases : (lClass39 (b :: L) - 7) / 2 % 4 = 0 ∨ (lClass39 (b :: L) - 7) / 2 % 4 = 1 ∨
-                              (lClass39 (b :: L) - 7) / 2 % 4 = 2 ∨ (lClass39 (b :: L) - 7) / 2 % 4 = 3 := by omega
-              rcases hm_cases with hmv | hmv | hmv | hmv
-              · simp only [hmv, Nat.reduceBEq, ↓reduceIte] at hst
-                rw [hm0 hmv]; exact hst
-              · simp only [hmv, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hst
-                rcases hm1 hmv with h | h
-                · rw [h]; exact hst.1
-                · rw [h]; exact hst.2
-              · simp only [hmv, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hst
-                rcases hm2 hmv with h | h
-                · rw [h]; exact hst.1
-                · rw [h]; exact hst.2
-              · simp only [hmv, Nat.reduceBEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hst
-                rcases hm3 hmv with h | h | h | h
-                · rw [h]; exact hst.1.1.1
-                · rw [h]; exact hst.1.1.2
-                · rw [h]; exact hst.1.2
-                · rw [h]; exact hst.2
-        rw [← hL] at hd2 hd3
-        exact checkEdge_sound hmono hedge hd0' hd1'' hd2 hd3
-    · have hd0b : (trDigit rule c.stateB (c.high % 2) % 2 == 1) = false := by
-        unfold trOut at hout; simp at hout ⊢; omega
-      simp only [hd', hd0b, Bool.false_eq_true, ↓reduceIte, hnb, hw] at hst
-      have hstep_some : step rule c = some ⟨trStateB rule c.stateB (c.high % 2),
-          trWrite rule c.stateB (c.high % 2) :: c.lower, c.high / 2⟩ := by
-        rw [step_eq_if, if_neg hout]
-      refine ⟨(fun hn => by rw [hstep_some] at hn; cases hn), fun d hd_eq => ?_⟩
-      rw [hstep_some] at hd_eq; injection hd_eq with hd_eq; subst hd_eq
-      have ⟨hd0, hd1'⟩ := hIn_deltas c.high
-      have ⟨hd2, hd3⟩ := lIn_deltas c.lower (trWrite rule c.stateB (c.high % 2))
-      have hd0eq := hIn_d0_eq8 c.high
-      have hdiv := hClass8_div2 c.high
-      have hedge : checkEdge ws (t.get 64 (α624 c))
-          (t.get 64 (α624 ⟨trStateB rule c.stateB (c.high % 2),
-            trWrite rule c.stateB (c.high % 2) :: c.lower, c.high / 2⟩))
-          (if c.high < 2 then (if c.high = 0 then 1 else 2) else c.high % 2)
-          (1 - c.high % 2)
-          (1 + (1 - (trWrite rule c.stateB (c.high % 2)).toNat))
-          (1 + (trWrite rule c.stateB (c.high % 2)).toNat) = true := by
-        have hαd : α624 ⟨trStateB rule c.stateB (c.high % 2),
-            trWrite rule c.stateB (c.high % 2) :: c.lower, c.high / 2⟩ =
-            (if trStateB rule c.stateB (c.high % 2) then 312 else 0) +
-            lClass39 (trWrite rule c.stateB (c.high % 2) :: c.lower) * 8 + hClass8 (c.high / 2) := rfl
-        rw [hαd, lClass39_push]
-        rw [hd0eq, hClass8_mod2 c.high] at hst
-        by_cases hh2 : hClass8 c.high < 2
-        · simp only [hh2, ↓reduceIte] at hst
-          rw [hdiv.1 hh2, add_zero]; exact hst
-        · by_cases hh4 : hClass8 c.high < 4
-          · simp only [hh2, hh4, ↓reduceIte] at hst
-            rw [hdiv.2.1 hh2 hh4]; exact hst
-          · simp only [hh2, hh4, ↓reduceIte, Bool.and_eq_true] at hst
-            rcases hdiv.2.2 hh4 with h2 | h4 | h6
-            · rw [h2]; simpa [add_assoc] using hst.1.1
-            · rw [h4]; simpa [add_assoc] using hst.1.2
-            · rw [h6]; simpa [add_assoc] using hst.2
-      exact checkEdge_sound hmono hedge hd0 hd1' hd2 hd3
-  · intro input
-    unfold α624; simp only [Bool.false_eq_true, ↓reduceIte, lClass39, zero_mul, zero_add]
-    have := hClass8_lt8 input
-    interval_cases hClass8 input <;> assumption
-  · intro hok; simpa [hok] using hsmall
-
-/-! ## Section 7: Certified Split-BST Tables (1,457 rules) & 4,096-Rule Coverage -/
-def cns0 : BST (ℕ × ℕ × ℕ) := .nd (411,64767,65280) (.nd (307,62719,61680) (.nd (281,255,240) (.nd (267,255,240) (.nd (259,255,240) (.nd (257,255,240) .e .e) (.nd (265,255,240) .e .e)) (.nd (275,62719,61680) (.nd (273,62975,61680) .e .e) (.nd (280,255,240) .e .e))) (.nd (286,62719,61680) (.nd (283,255,240) (.nd (282,62719,61680) .e .e) (.nd (284,255,240) .e .e)) (.nd (291,255,240) (.nd (289,255,240) .e .e) (.nd (305,62975,61680) .e .e)))) (.nd (395,65535,65280) (.nd (387,64767,65280) (.nd (314,65279,62708) (.nd (312,255,244) .e .e) (.nd (385,65535,65280) .e .e)) (.nd (391,61695,65416) (.nd (389,61695,65450) .e .e) (.nd (393,65535,65280) .e .e))) (.nd (407,65535,65416) (.nd (403,65535,65280) (.nd (401,65535,65280) .e .e) (.nd (405,65535,65450) .e .e)) (.nd (409,65535,65280) (.nd (408,64767,65280) .e .e) (.nd (410,65535,65280) .e .e))))) (.nd (1299,65487,61680) (.nd (1283,65535,61680) (.nd (419,64767,65280) (.nd (414,64767,65280) (.nd (412,64767,65280) .e .e) (.nd (417,65535,65280) .e .e)) (.nd (435,64767,65280) (.nd (433,65535,65280) .e .e) (.nd (1281,65535,61680) .e .e))) (.nd (1291,65535,61680) (.nd (1289,65535,61680) (.nd (1288,65535,61680) .e .e) (.nd (1290,65535,61680) .e .e)) (.nd (1294,65535,61680) (.nd (1292,65535,61680) .e .e) (.nd (1297,65535,61680) .e .e)))) (.nd (1315,65487,61680) (.nd (1307,65487,61680) (.nd (1305,65535,61680) (.nd (1304,65535,61680) .e .e) (.nd (1306,65487,61680) .e .e)) (.nd (1310,65487,61680) (.nd (1308,65487,61680) .e .e) (.nd (1313,65535,61680) .e .e))) (.nd (1331,65487,61680) (.nd (1322,65295,62965) (.nd (1320,65535,62965) .e .e) (.nd (1329,65535,61680) .e .e)) (.nd (1338,65295,62708) (.nd (1336,65535,62708) .e .e) .e))))
-def cns1 : BST (ℕ × ℕ × ℕ) := .nd (2073,255,240) (.nd (1434,3855,3840) (.nd (1420,65455,65280) (.nd (1416,65455,65280) (.nd (1413,65535,65450) (.nd (1411,65423,65280) .e .e) (.nd (1415,65519,65416) .e .e)) (.nd (1418,3855,3840) (.nd (1417,3855,3840) .e .e) (.nd (1419,3855,3840) .e .e))) (.nd (1429,3855,3850) (.nd (1425,3855,3840) (.nd (1422,3855,3840) .e .e) (.nd (1427,3855,3840) .e .e)) (.nd (1432,65423,65280) (.nd (1431,3855,3848) .e .e) (.nd (1433,3855,3840) .e .e)))) (.nd (2049,255,240) (.nd (1441,65455,65280) (.nd (1436,65423,65280) (.nd (1435,3855,3840) .e .e) (.nd (1438,3855,3840) .e .e)) (.nd (1457,3855,3840) (.nd (1443,65423,65280) .e .e) (.nd (1459,3855,3840) .e .e))) (.nd (2065,62975,61680) (.nd (2057,255,240) (.nd (2051,255,240) .e .e) (.nd (2059,255,240) .e .e)) (.nd (2072,255,240) (.nd (2067,62719,61680) .e .e) .e)))) (.nd (2195,65487,61680) (.nd (2099,58623,61680) (.nd (2078,58623,61680) (.nd (2075,255,240) (.nd (2074,62719,61680) .e .e) (.nd (2076,255,240) .e .e)) (.nd (2083,255,240) (.nd (2081,255,240) .e .e) (.nd (2097,62975,61680) .e .e))) (.nd (2179,65535,61680) (.nd (2106,65279,62708) (.nd (2104,255,244) .e .e) (.nd (2177,65535,61680) .e .e)) (.nd (2187,65535,61680) (.nd (2185,65535,61680) .e .e) (.nd (2193,65535,61680) .e .e)))) (.nd (2211,61391,61680) (.nd (2203,61391,61680) (.nd (2201,65535,61680) (.nd (2200,65535,61680) .e .e) (.nd (2202,65487,61680) .e .e)) (.nd (2206,61391,61680) (.nd (2204,61391,61680) .e .e) (.nd (2209,65535,61680) .e .e))) (.nd (2234,65295,62708) (.nd (2227,61391,61680) (.nd (2225,65535,61680) .e .e) (.nd (2232,65535,62708) .e .e)) (.nd (2307,255,240) (.nd (2305,255,240) .e .e) .e))))
-def cnm2 : BST (ℕ × ℕ × ℕ) := .nd (1409,65455,65280) cns0 cns1
-def cns3 : BST (ℕ × ℕ × ℕ) := .nd (2483,52431,65520) (.nd (2433,65535,65520) (.nd (2332,79,240) (.nd (2328,255,240) (.nd (2321,62975,61680) (.nd (2315,95,240) .e .e) (.nd (2323,62671,61680) .e .e)) (.nd (2330,62671,61680) (.nd (2329,95,240) .e .e) (.nd (2331,79,240) .e .e))) (.nd (2353,62975,61680) (.nd (2337,95,240) (.nd (2334,50383,61680) .e .e) (.nd (2339,79,240) .e .e)) (.nd (2360,255,244) (.nd (2355,50383,61680) .e .e) (.nd (2362,65039,62708) .e .e)))) (.nd (2458,65487,65520) (.nd (2449,65535,65520) (.nd (2441,65535,65520) (.nd (2435,64767,65520) .e .e) (.nd (2443,65535,65520) .e .e)) (.nd (2456,64767,65520) (.nd (2451,65487,65520) .e .e) (.nd (2457,65535,65520) .e .e))) (.nd (2465,65535,65520) (.nd (2460,52431,65520) (.nd (2459,52431,61424) .e .e) (.nd (2462,52431,65520) .e .e)) (.nd (2481,65535,65520) (.nd (2467,52431,65520) .e .e) .e)))) (.nd (3097,65535,65280) (.nd (3083,65535,65280) (.nd (3079,61695,65416) (.nd (3075,64767,65280) (.nd (3073,65535,65280) .e .e) (.nd (3077,61695,65450) .e .e)) (.nd (3081,65535,65280) (.nd (3080,65535,65280) .e .e) (.nd (3082,65535,65280) .e .e))) (.nd (3091,65535,65280) (.nd (3086,65535,65280) (.nd (3084,65535,65280) .e .e) (.nd (3089,65535,65280) .e .e)) (.nd (3095,65535,65416) (.nd (3093,65535,65450) .e .e) (.nd (3096,64767,65280) .e .e)))) (.nd (3123,60671,65280) (.nd (3102,60671,65280) (.nd (3099,60671,65280) (.nd (3098,65535,65280) .e .e) (.nd (3100,60671,65280) .e .e)) (.nd (3107,60671,65280) (.nd (3105,65535,65280) .e .e) (.nd (3121,65535,65280) .e .e))) (.nd (3207,65519,65416) (.nd (3203,65423,65280) (.nd (3201,65455,65280) .e .e) (.nd (3205,65535,65450) .e .e)) (.nd (3209,3855,3840) (.nd (3208,65455,65280) .e .e) .e))))
-def cns4 : BST (ℕ × ℕ × ℕ) := .nd (3355,2127,4080) (.nd (3249,3855,3840) (.nd (3224,65423,65280) (.nd (3217,3855,3840) (.nd (3212,65455,65280) (.nd (3211,3855,3840) .e .e) (.nd (3214,3855,3840) .e .e)) (.nd (3221,3855,3850) (.nd (3219,3855,3840) .e .e) (.nd (3223,3855,3848) .e .e))) (.nd (3228,61327,65280) (.nd (3226,3855,3840) (.nd (3225,3855,3840) .e .e) (.nd (3227,3855,3840) .e .e)) (.nd (3233,65455,65280) (.nd (3230,3855,3840) .e .e) (.nd (3235,61327,65280) .e .e)))) (.nd (3340,65535,65520) (.nd (3336,65535,65520) (.nd (3329,65535,65520) (.nd (3251,3855,3840) .e .e) (.nd (3331,64767,65520) .e .e)) (.nd (3338,65535,65520) (.nd (3337,2655,4080) .e .e) (.nd (3339,2655,4080) .e .e))) (.nd (3352,64767,65520) (.nd (3345,65535,65520) (.nd (3342,65535,65520) .e .e) (.nd (3347,65487,65520) .e .e)) (.nd (3354,65487,65520) (.nd (3353,2655,4080) .e .e) .e)))) (.nd (3470,2575,3840) (.nd (3459,64655,65280) (.nd (3363,52431,65520) (.nd (3358,52431,65520) (.nd (3356,52431,65520) .e .e) (.nd (3361,65535,65520) .e .e)) (.nd (3379,52431,65520) (.nd (3377,65535,65520) .e .e) (.nd (3457,65455,65280) .e .e))) (.nd (3465,2575,3840) (.nd (3463,61679,65416) (.nd (3461,61695,65450) .e .e) (.nd (3464,65455,65280) .e .e)) (.nd (3467,2575,3840) (.nd (3466,3855,3840) .e .e) (.nd (3468,65455,65280) .e .e)))) (.nd (3483,2063,3840) (.nd (3479,3855,3848) (.nd (3475,3855,3840) (.nd (3473,3855,3840) .e .e) (.nd (3477,3855,3850) .e .e)) (.nd (3481,2575,3840) (.nd (3480,64655,65280) .e .e) (.nd (3482,3855,3840) .e .e))) (.nd (3491,52367,65280) (.nd (3486,2063,3840) (.nd (3484,52367,65280) .e .e) (.nd (3489,65455,65280) .e .e)) (.nd (3507,2063,3840) (.nd (3505,2575,3840) .e .e) .e))))
-def cnm5 : BST (ℕ × ℕ × ℕ) := .nd (3210,3855,3840) cns3 cns4
-def cnm6 : BST (ℕ × ℕ × ℕ) := .nd (2313,95,240) cnm2 cnm5
-abbrev bstNever32 := cnm6
-theorem ok_cns0 : cns0.all checkNever32 = true := by decide
-theorem ok_cns1 : cns1.all checkNever32 = true := by decide
-theorem ok_cnm2 : cnm2.all checkNever32 = true := by simp only [cnm2, BST.all, ok_cns0, ok_cns1, Bool.and_true]; decide
-theorem ok_cns3 : cns3.all checkNever32 = true := by decide
-theorem ok_cns4 : cns4.all checkNever32 = true := by decide
-theorem ok_cnm5 : cnm5.all checkNever32 = true := by simp only [cnm5, BST.all, ok_cns3, ok_cns4, Bool.and_true]; decide
-theorem ok_cnm6 : cnm6.all checkNever32 = true := by simp only [cnm6, BST.all, ok_cnm2, ok_cnm5, Bool.and_true]; decide
-theorem ok_bstNever32 : bstNever32.all checkNever32 = true := ok_cnm6
-def cps0 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (341,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb000b000c000c) (.nd (326,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101010101010101010100010001) (.nd (315,true,[(2,4,3,0),(2,0,3,0),(0,0,2,0)],0x7213532372135323,0x3030303000c0000) (.nd (271,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x3a2b2c1c3a2b2c1c,0x1b0c1c0c000d0000) (.nd (263,false,[(2,2,1,0),(0,0,1,0),(0,0,1,0)],0x3a3a2b1b3a3a2b1b,0x3a0b2b0b000c0000) (.nd (261,false,[(0,4,1,0),(0,4,1,0),(0,0,1,0)],0xa1a0b1b0a1a0b1b,0xa0b0b0b000c000c) .e .e) (.nd (269,false,[(0,2,1,0),(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a1b1c1c1a1b1c1c,0xb0c0c0c000d000d) .e .e)) (.nd (279,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x1010101010101003a1b2b1b3a1b2b1b,0x101010101010000010b010b010c0000) (.nd (277,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1010101010101011a1b1b1b1a1b1b1b,0x101010101010101010b010b010c010c) .e .e) (.nd (299,true,[(2,6,5,0),(2,0,5,0),(0,0,2,0)],0xa2237333a2237333,0x3030303000c000c) .e .e))) (.nd (323,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb000b000c000c) (.nd (321,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb000b000c000c) (.nd (320,false,[(0,0,0,0)],0x1010101010a010a,0x1000100010001) .e .e) (.nd (322,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101010101010101) .e .e)) (.nd (325,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb000b000c000c) (.nd (324,false,[(0,0,0,0)],0x1010101010a010a,0x101010100010001) .e .e) .e))) (.nd (333,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb000b000c000c) (.nd (330,false,[(0,8,7,5),(0,8,7,5),(0,0,2,0)],0x222223232222232322222323220c230c,0x252035302520353025203530c520c53) (.nd (328,false,[(0,0,0,0)],0x1010101010a010a,0x1000100010001) (.nd (327,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb000b000c000c) .e .e) (.nd (329,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb000b000c000c) .e .e)) (.nd (332,false,[(1,5,0,0),(1,5,0,0),(0,0,0,0)],0xa2b01010a0c010c,0x1b1b1401001b0001) (.nd (331,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb000b000c000c) .e .e) .e)) (.nd (338,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101010101010101) (.nd (336,false,[(0,0,0,0)],0x1010101010a010a,0x1000100010001) (.nd (335,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb000b000c000c) .e .e) (.nd (337,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb000b000c000c) .e .e)) (.nd (340,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101000100010101010100010001) (.nd (339,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb000b000c000c) .e .e) .e)))) (.nd (363,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb000b000c000c) (.nd (352,false,[(0,0,0,0)],0x1010101010a010a,0x1000100010001) (.nd (345,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb000b000c000c) (.nd (343,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb000b000c000c) (.nd (342,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101010101010101) .e .e) (.nd (344,false,[(0,0,0,0)],0x1010101010a010a,0x1000100010001) .e .e)) (.nd (349,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb000b000c000c) (.nd (347,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb000b000c000c) .e .e) (.nd (351,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb000b000c000c) .e .e))) (.nd (360,false,[(0,0,0,0)],0x1010101010a010a,0x1000100010001) (.nd (354,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101010101010101) (.nd (353,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb000b000c000c) .e .e) (.nd (355,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb000b000c000c) .e .e)) (.nd (362,false,[(0,4,3,1),(0,4,3,1),(0,4,3,1),(0,0,3,1),(0,0,0,1)],0x2b2b2c2c2b0d2c0d2a2b2c2c2a0e2c0e,0xb3b0c3c0d3b0d1d0b3b0c3c0e3b0e1d) (.nd (361,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb000b000c000c) .e .e) .e))) (.nd (379,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb000b000c000c) (.nd (371,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb000b000c000c) (.nd (369,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb000b000c000c) (.nd (368,false,[(0,0,0,0)],0x1010101010a010a,0x1000100010001) .e .e) (.nd (370,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101010101010101) .e .e)) (.nd (377,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb000b000c000c) (.nd (376,false,[(0,0,0,0)],0x1010101010a010a,0x1000100010001) .e .e) .e)) (.nd (448,false,[(0,0,0,0)],0x1010101010a010a,0x1000000010000) (.nd (440,false,[(0,0,0,1),(0,0,0,1)],0x10101010000000001010101011a0101,0x10101010a010a01010100000b010000) (.nd (397,false,[(0,6,3,7),(0,6,3,7),(0,0,0,2)],0x32423343324233433242334332423343,0x202030302020303020003000c000c00) .e .e) (.nd (442,false,[(7,1,0,2),(7,1,0,2),(0,0,0,1),(0,0,0,0)],0x23230101232301012223010122230101,0x4303430114031401430300000d030000) .e .e)) (.nd (450,false,[(0,0,0,0)],0x10101010101010001010101010a010a,0x1010000010100000101000001010000) (.nd (449,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e) .e))))
-def cps1 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (489,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) (.nd (469,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a1b1b1b1a0c1b0c,0xb0000000c0000) (.nd (461,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a1b1b1b1a0c1b0c,0xb0000000c0000) (.nd (455,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) (.nd (453,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a1b1b1b1a0c1b0c,0xb0000000c0000) (.nd (452,false,[(0,0,0,0)],0x1010101010a010a,0x101010000010000) .e .e) (.nd (454,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010100010101000101000000010000) .e .e)) (.nd (457,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) (.nd (456,false,[(0,0,0,0)],0x1010101010a010a,0x1000000010000) .e .e) (.nd (459,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e))) (.nd (466,false,[(0,0,0,0)],0x10101010101010001010101010a010a,0x1010000010100000101000001010000) (.nd (464,false,[(0,0,0,0)],0x1010101010a010a,0x1000000010000) (.nd (463,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e) (.nd (465,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e)) (.nd (468,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010100000100000101010000010000) (.nd (467,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e) .e))) (.nd (477,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a1b1b1b1a0c1b0c,0xb0000000c0000) (.nd (473,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) (.nd (471,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) (.nd (470,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010100010101000101000001010000) .e .e) (.nd (472,false,[(0,0,0,0)],0x1010101010a010a,0x1000000010000) .e .e)) (.nd (476,false,[(4,4,3,0),(4,0,3,0),(0,0,0,0)],0x62034303620c430c,0x1313130000130000) (.nd (475,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e) .e)) (.nd (482,false,[(0,0,0,0)],0x10101010101010001010101010a010a,0x1010101010100000101010101010000) (.nd (480,false,[(0,0,0,0)],0x1010101010a010a,0x1000000010000) (.nd (479,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e) (.nd (481,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e)) (.nd (488,false,[(0,0,0,0)],0x1010101010a010a,0x1000000010000) (.nd (483,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e) .e)))) (.nd (781,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a001b0c1a0c1b,0xa0b0b0b000c000c) (.nd (507,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) (.nd (498,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101000001010000) (.nd (496,false,[(0,0,0,0)],0x1010101010a010a,0x1000000010000) (.nd (491,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e) (.nd (497,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e)) (.nd (504,false,[(0,0,0,0)],0x1010101010a010a,0x1000000010000) (.nd (499,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e) (.nd (505,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) .e .e))) (.nd (775,false,[(0,4,1,0),(0,0,1,0),(0,0,1,0)],0x1a3a1b1b0c3a0c1b,0x2a0b2b0b000c0000) (.nd (771,false,[(0,0,0,0)],0x10101010a010a01,0x101010100000000) (.nd (769,false,[(0,0,0,0)],0x10101010a010a01,0x101010100000000) .e .e) (.nd (773,false,[(0,4,1,0),(0,4,1,0),(0,0,1,0)],0x21a031b0c1a0c1b,0xa0b0b0b000c000c) .e .e)) (.nd (779,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) (.nd (777,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) .e .e) .e))) (.nd (790,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) (.nd (786,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) (.nd (784,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) (.nd (783,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a001b0c2a0c1b,0x1a0b1b0b000c0000) .e .e) (.nd (785,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) .e .e)) (.nd (788,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) (.nd (787,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) .e .e) .e)) (.nd (795,false,[(0,0,0,0)],0x100000a010a01,0x101010100000000) (.nd (793,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) (.nd (792,false,[(0,0,0,0)],0x10101010a010a01,0x101010100000000) .e .e) (.nd (794,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) .e .e)) (.nd (798,false,[(0,0,0,0)],0x101000000010000010100000a010a01,0x1010101000000000101010100000000) (.nd (796,false,[(0,0,0,0)],0x100000a010a01,0x101010100000000) .e .e) .e))))
-def cpm2 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (451,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0xb0000000c0000) cps0 cps1
-def cps3 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (927,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000000) (.nd (911,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000000) (.nd (827,false,[(2,0,3,0),(0,0,2,0)],0x1200000b120b22,0x2020202000b0000) (.nd (817,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) (.nd (811,false,[(2,0,5,0),(0,0,2,0)],0x2200000b220b32,0x2020202000b000b) (.nd (803,false,[(0,0,0,0)],0x100000a010a01,0x101010100000000) .e .e) (.nd (816,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) .e .e)) (.nd (819,false,[(0,0,0,0)],0x101000000010000010100000a010a01,0x1010101000000000101010100000000) (.nd (818,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) .e .e) (.nd (824,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010000) .e .e))) (.nd (905,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a0000000000000000) (.nd (901,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101010101010100010001000100) (.nd (897,false,[(0,6,3,1),(0,0,3,1),(0,0,3,1),(0,0,0,1)],0xa4a0b1b0c4a0c1c0a4a0b1b0d4a0d1c,0x3a3a3b0b3a0c3b0c0000000000000000) .e .e) (.nd (903,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101010101010100000001000000) .e .e)) (.nd (909,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) (.nd (907,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a0000000000000000) .e .e) .e))) (.nd (918,false,[(4,0,0,1),(0,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0x1a0a01010000000000000000) (.nd (915,false,[(0,4,0,1),(0,0,0,1),(0,0,0,1)],0xb3a0b1b000000000c3a0c1b,0x2a0b2b0b0000000000000000) (.nd (913,false,[(0,4,0,1),(0,0,0,1),(0,0,0,1)],0xb3a0b1b000000000c3a0c1b,0x2a0b2b0b0000000000000000) (.nd (912,false,[(3,7,0,4),(0,3,0,1),(0,0,0,1)],0x121201010b120b01121201010c120c01,0x2020101020201010000000000000000) .e .e) (.nd (914,false,[(4,0,0,1),(0,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0x1a1a01010000000000000000) .e .e)) (.nd (917,false,[(4,0,0,1),(0,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0x1a1a0101000000001a000100) (.nd (916,false,[(1,5,0,2),(0,3,0,1),(0,0,0,1)],0x21201010b120b01021201010c120c01,0x2020101020201010000000000000000) .e .e) .e)) (.nd (923,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a0000000000000000) (.nd (921,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a0000000000000000) (.nd (919,false,[(8,0,0,1),(0,0,0,1),(0,0,0,0)],0x13321312000000000c320c12,0x420262020000000042000000) .e .e) (.nd (922,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb1a0b010000000000000000) .e .e)) (.nd (926,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb000000000000000c1a0c01,0xb1a0b010000000000000000) (.nd (925,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000b00) .e .e) .e)))) (.nd (1344,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101010101010101) (.nd (953,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000000) (.nd (944,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101010101010000000000000000) (.nd (937,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) (.nd (929,false,[(0,4,3,1),(0,4,3,1),(0,0,3,1),(0,0,0,1)],0xa3a0b3b0c3a0c1c0a3a0b3b0d3a0d1c,0x2a2a2b2b2a0c2b0c0000000000000000) .e .e) (.nd (939,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000b00) .e .e)) (.nd (946,false,[(2,2,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0x1a1a01010000000000000000) (.nd (945,false,[(0,2,0,1),(0,2,0,1),(0,0,0,1)],0xb000b00000000000c2a0c2b,0x1a1b1b1b0000000000000000) .e .e) (.nd (947,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0xb000000000000000c3a0c1b,0x2a0b1b0b0000000000000000) .e .e))) (.nd (1293,false,[(0,6,1,5),(0,6,1,5),(0,0,1,1),(0,0,1,0)],0x2a2a2b2b2a2a2b2b2a2b2b1c2a2b2b1c,0xa1a0b1b0a1a0b1b030c1c0c0d0d0d0d) (.nd (955,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000000) (.nd (954,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb1a0b01000000000c000000) .e .e) (.nd (1285,false,[(0,6,1,5),(0,6,1,5),(0,6,1,5),(0,0,1,1),(0,0,1,0)],0x3b3b3c3c3a3b3c3c3b3b3c1d3a3b3c1d,0x1b2b1c2c1b2b1c2c1b0d2d0d1b0e2d0e) .e .e)) (.nd (1303,false,[(0,0,1,0),(0,0,1,0)],0x10101010101010100000000011a011a,0x101010101010000010a010a010b0000) (.nd (1301,false,[(0,0,1,0),(0,0,1,0)],0x10101010101010100000000011a011a,0x101010101010101010a010a010b010b) .e .e) .e))) (.nd (1353,false,[(0,4,0,3),(0,4,0,3),(0,0,0,0)],0x1212131300000000120c130c,0x2000300000000000c000c00) (.nd (1349,false,[(0,4,1,3),(0,4,1,3),(0,4,1,3),(0,0,1,0),(0,0,1,0)],0x2b2b24242a2b24242b0d240d2a0e240e,0x1b2b14241b2b14241b0d1d0d1b0e1d0e) (.nd (1346,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101010101010101) (.nd (1345,false,[(0,6,3,5),(0,6,3,5),(0,0,1,0),(0,0,1,0)],0x2a2a23232a2a23232a0c230c2a0d230d,0x1a3a13331a3a13331a0c1c0c1a0d1c0d) .e .e) (.nd (1348,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101010101010101) .e .e)) (.nd (1352,false,[(0,4,0,3),(0,4,0,3),(0,0,0,0)],0x1212131300000000120c130c,0x2000300000000000c000c00) (.nd (1350,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101010101010101) .e .e) .e)) (.nd (1357,false,[(0,4,0,3),(0,4,0,3),(0,0,0,0)],0x1212131300000000120c130c,0x2000300000000000c000c00) (.nd (1355,false,[(0,4,0,3),(0,4,0,3),(0,0,0,0)],0x1212131300000000120c130c,0x2000300000000000c000c00) (.nd (1354,false,[(0,4,0,3),(0,4,0,3),(0,0,0,0)],0x1212131300000000120c130c,0x2000300000000000c000c00) .e .e) (.nd (1356,false,[(0,4,0,3),(0,4,0,3),(0,0,0,0)],0x1212131300000000120c130c,0x2000300000000000c000c00) .e .e)) (.nd (1359,false,[(0,4,0,3),(0,4,0,3),(0,0,0,0)],0x1212131300000000120c130c,0x2000300000000000c000c00) (.nd (1358,false,[(0,4,0,3),(0,4,0,3),(0,0,0,0)],0x1212131300000000120c130c,0x2000300000000000c000c00) .e .e) .e))))
-def cps4 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (1472,false,[(0,0,0,0)],0x10101010101010101010100010a010a,0x1010000010100000101000001010000) (.nd (1392,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010100010001000100) (.nd (1376,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101010101010101) (.nd (1364,false,[(0,0,0,0)],0x101010100000000010a010a,0x10001000000000001000100) (.nd (1362,false,[(0,0,0,0)],0x101010100000000010a010a,0x10001000000000001000100) (.nd (1361,false,[(0,0,0,0)],0x101010100000000010a010a,0x10001000000000001000100) .e .e) (.nd (1363,false,[(0,0,0,0)],0x101010100000000010a010a,0x10001000000000001000100) .e .e)) (.nd (1366,false,[(0,0,0,0)],0x101010100000000010a010a,0x10001000000000001000100) (.nd (1365,false,[(0,0,0,0)],0x101010100000000010a010a,0x10001000000000001000100) .e .e) (.nd (1367,false,[(0,0,0,0)],0x101010100000000010a010a,0x10001000000000001000100) .e .e))) (.nd (1385,false,[(0,2,0,1),(0,2,0,1),(0,0,0,1)],0x1a1b1b1b000000001a0c1b0c,0xb000b00000000000c000c00) (.nd (1378,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010101010101000100) (.nd (1377,false,[(0,8,3,7),(0,7,3,7),(0,0,1,0),(0,0,1,0)],0x32322b2332322b23320c2b0c320d2b0d,0x22421b3322421b332b0c1c0c2b0d1c0d) .e .e) (.nd (1384,false,[(0,2,0,1),(0,2,0,1),(0,0,0,1)],0x1a1b1b1b000000001a0c1b0c,0xb000b00000000000c000c00) .e .e)) (.nd (1387,false,[(0,2,0,1),(0,2,0,1),(0,0,0,1)],0x1a1b1b1b000000001a0c1b0c,0xb000b00000000000c000c00) (.nd (1386,false,[(0,2,0,1),(0,2,0,1),(0,0,0,1)],0x1a1b1b1b000000001a0c1b0c,0xb000b00000000000c000c00) .e .e) .e))) (.nd (1403,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b1b0b000000002a0c1b0c,0xb000b00000000000c000c00) (.nd (1400,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b1b0b000000002a0c1b0c,0xb000b00000000000c000c00) (.nd (1394,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) (.nd (1393,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) .e .e) (.nd (1395,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) .e .e)) (.nd (1402,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b1b0b000000002a0c1b0c,0xb000b00000000000c000c00) (.nd (1401,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b1b0b000000002a0c1b0c,0xb000b00000000000c000c00) .e .e) .e)) (.nd (1464,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x10101012a1b0101010101002a1b0101,0x10101010b010b01010100000c010000) (.nd (1449,false,[(4,2,0,1),(0,0,0,1),(0,0,0,1)],0x1a1a0101000000001a1a0101,0xb2a0b01000000000c000c00) (.nd (1448,false,[(0,2,0,1),(0,2,0,1),(0,0,0,1)],0x10101011a1b0101010101011a1b0101,0x10101010b010b01010101010c010c01) .e .e) (.nd (1450,false,[(2,2,0,1),(0,0,0,1),(0,0,0,1)],0x1a1a0101000000001a1a0101,0xb1a0b01000000000c000c00) .e .e)) (.nd (1466,false,[(2,2,0,1),(2,0,0,1),(0,0,0,1)],0xa0a0101000000000a0a0101,0xb0a0b01000000000c000000) (.nd (1465,false,[(4,2,0,1),(3,0,0,1),(0,0,0,1)],0x20201010000000002020101,0xb120b01000000000c000000) .e .e) .e)))) (.nd (1513,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b1b0b000000002a0c1b0c,0xb000000000000000c000000) (.nd (1492,false,[(0,0,0,0)],0x101010100000000010a010a,0x10000000000000001000000) (.nd (1488,false,[(0,0,0,0)],0x101010100000000010a010a,0x10000000000000001000000) (.nd (1476,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010100010100000101010001010000) (.nd (1474,false,[(0,0,0,0)],0x10101010101010101010100010a010a,0x1010000010100000101000001010000) .e .e) (.nd (1478,false,[(0,0,0,0)],0x10101010101010101010100010a010a,0x1010100010101000101000001010000) .e .e)) (.nd (1490,false,[(0,0,0,0)],0x101010100000000010a010a,0x10000000000000001000000) (.nd (1489,false,[(0,0,0,0)],0x101010100000000010a010a,0x10000000000000001000000) .e .e) (.nd (1491,false,[(0,0,0,0)],0x101010100000000010a010a,0x10000000000000001000000) .e .e))) (.nd (1504,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010100000101010101010000) (.nd (1494,false,[(0,0,0,0)],0x101010100000000010a010a,0x10000000000000001000000) (.nd (1493,false,[(0,0,0,0)],0x101010100000000010a010a,0x10000000000000001000000) .e .e) (.nd (1495,false,[(0,0,0,0)],0x101010100000000010a010a,0x10000000000000001000000) .e .e)) (.nd (1512,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b1b0b000000002a0c1b0c,0xb000000000000000c000000) (.nd (1506,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010100000101010101000000) .e .e) .e))) (.nd (1528,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b1b0b000000002a0c1b0c,0xb000000000000000c000000) (.nd (1521,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000000) (.nd (1515,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b1b0b000000002a0c1b0c,0xb000000000000000c000000) (.nd (1514,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b1b0b000000002a0c1b0c,0xb000000000000000c000000) .e .e) (.nd (1520,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010100000001000000) .e .e)) (.nd (1523,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000000) (.nd (1522,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000000) .e .e) .e)) (.nd (1792,false,[(0,0,0,0)],0x10101010a010a01,0x101010100000000) (.nd (1530,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b1b0b000000002a0c1b0c,0xb000000000000000c000000) (.nd (1529,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b1b0b000000002a0c1b0c,0xb000000000000000c000000) .e .e) (.nd (1531,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b1b0b000000002a0c1b0c,0xb000000000000000c000000) .e .e)) (.nd (1794,false,[(0,0,0,0)],0x101010100010000010101010a010a01,0x1010101000000000101010100000000) (.nd (1793,false,[(0,0,0,0)],0x10101010a010a01,0x101010100000000) .e .e) .e))))
-def cpm5 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (1360,false,[(0,0,0,0)],0x101010100000000010a010a,0x10001000000000001000100) cps3 cps4
-def cpm6 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (801,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) cpm2 cpm5
-def cps7 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (1832,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010001) (.nd (1810,false,[(0,0,0,0)],0x101010100010000010100000a010a01,0x1010101000000000101010100000000) (.nd (1803,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) (.nd (1799,false,[(0,4,1,0),(0,0,1,0),(0,0,1,0)],0x3a3a3a1b0c3a0c1b,0x2a0b2b0b000c0000) (.nd (1797,false,[(0,4,1,0),(0,4,1,0),(0,0,1,0)],0x1a1a1a1b0c1a0c1b,0xa0b0b0b000c000c) (.nd (1796,false,[(0,0,0,0)],0x10101010a010a01,0x101010100000000) .e .e) (.nd (1798,false,[(0,0,0,0)],0x101010100010000010101010a010a01,0x1010101000000000101010100000000) .e .e)) (.nd (1801,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) (.nd (1800,false,[(0,0,0,0)],0x10101010a010a01,0x101010100000000) .e .e) (.nd (1802,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) .e .e))) (.nd (1807,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a001b0c2a0c1b,0x1a0b1b0b000c0000) (.nd (1805,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a001b0c1a0c1b,0xa0b0b0b000c000c) (.nd (1804,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) .e .e) (.nd (1806,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) .e .e)) (.nd (1809,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) (.nd (1808,false,[(0,0,0,0)],0x101010100010000010101010a010a01,0x1010101000000000101010100000000) .e .e) .e))) (.nd (1819,false,[(0,0,0,0)],0x100000a010a01,0x101010100000000) (.nd (1816,false,[(0,0,0,0)],0x10101010a010a01,0x101010100000000) (.nd (1812,false,[(0,0,0,0)],0x101010100010000010100000a010a01,0x1010101000000000101010100000000) (.nd (1811,false,[(0,0,0,0)],0x101010100010000010100000a010a01,0x1010101000000000101010100000000) .e .e) (.nd (1814,false,[(0,0,0,0)],0x101010100010000010100000a010a01,0x1010101000000000101010100000000) .e .e)) (.nd (1818,false,[(0,0,0,0)],0x101010100010000010100000a010a01,0x1010101000000000101010100000000) (.nd (1817,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) .e .e) .e)) (.nd (1825,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) (.nd (1822,false,[(0,0,0,0)],0x101000000010000010100000a010a01,0x1010101000000000101010100000000) (.nd (1820,false,[(0,0,0,0)],0x100000a010a01,0x101010100000000) .e .e) (.nd (1824,false,[(0,0,0,0)],0x10101010a010a01,0x101010100000000) .e .e)) (.nd (1827,false,[(0,0,0,0)],0x100000a010a01,0x101010100000000) (.nd (1826,false,[(0,0,0,0)],0x101010100010000010100000a010a01,0x1010101000000000101010100000000) .e .e) .e)))) (.nd (1929,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a0000000000000000) (.nd (1851,false,[(2,0,3,0),(0,0,2,0)],0x1200000b120b22,0x2020202000b0000) (.nd (1842,false,[(0,0,0,0)],0x101010100010000010100000a010a01,0x1010101000000000101010100000000) (.nd (1840,false,[(0,0,0,0)],0x101010100010000010101010a010a01,0x1010101000000000101010100000000) (.nd (1835,false,[(2,0,5,0),(0,0,2,0)],0x2200000b220b32,0x2020202000b000b) .e .e) (.nd (1841,false,[(0,0,0,0)],0x101010100010001010101010a010a01,0x1010101000000000101010100000000) .e .e)) (.nd (1848,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010000) (.nd (1843,false,[(0,0,0,0)],0x101000000010000010100000a010a01,0x1010101000000000101010100000000) .e .e) (.nd (1850,false,[(4,0,5,1),(3,0,0,1),(0,0,0,1)],0x121212010b120b00121200000c120c01,0x2020201000200000202020100020000) .e .e))) (.nd (1926,false,[(0,0,0,0)],0x101010100010000010100000a010a01,0x1010101010101010000000000000000) (.nd (1924,false,[(0,0,0,0)],0x101010100010000010100000a010a01,0x1010101010101010000000000000000) (.nd (1920,false,[(0,0,0,0)],0x101010100010000010100000a010a01,0x1010101010101010000000000000000) .e .e) (.nd (1925,false,[(0,0,0,0)],0x101010100010000010101010a010a01,0x1010101010101010100010001000100) .e .e)) (.nd (1928,false,[(6,0,9,1),(0,0,0,1),(0,0,0,1)],0xa1a0a010b1a0b010a1a0a000c1a0c01,0x3a3a0a010b3a0b010000000000000000) (.nd (1927,false,[(0,0,0,0)],0x101010100010000010101000a010a01,0x1010101010101010100000001000000) .e .e) .e))) (.nd (1937,false,[(0,4,0,1),(0,0,0,1),(0,0,0,1)],0xb3a0b1b000000000c3a0c1b,0x2a0b2b0b0000000000000000) (.nd (1934,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb000b00000000000c1a0c01,0xb1a0b010000000000000000) (.nd (1931,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a0000000000000000) (.nd (1930,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb1a0b010000000000000000) .e .e) (.nd (1933,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) .e .e)) (.nd (1936,false,[(4,0,5,1),(0,0,0,1),(0,0,0,1)],0xa0a0a010b0a0b010a0a00000c0a0c01,0x1a1a01011a1a01010000000000000000) (.nd (1935,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000000) .e .e) .e)) (.nd (1941,false,[(4,0,0,1),(0,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0x1a1a0101000000001a000100) (.nd (1939,false,[(0,4,0,1),(0,0,0,1),(0,0,0,1)],0xb3a0b1b000000000c3a0c1b,0x2a0b2b0b0000000000000000) (.nd (1938,false,[(4,0,0,1),(0,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0x1a1a01010000000000000000) .e .e) (.nd (1940,false,[(6,0,5,1),(0,0,0,1),(0,0,0,0)],0x1202120113021301120200000c020c01,0x22220101222201010000000000000000) .e .e)) (.nd (1943,false,[(8,0,0,1),(0,0,0,1),(0,0,0,0)],0x13321312000000000c320c12,0x420262020000000042000000) (.nd (1942,false,[(4,0,0,1),(0,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0x1a0a01010000000000000000) .e .e) .e))))
-def cps8 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (2089,false,[(1,3,0,0),(0,2,0,0)],0x202010102020101,0x12120301000b000b) (.nd (1970,false,[(2,2,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xa0a01010000000000000000) (.nd (1952,false,[(0,0,0,0)],0x101010100010000010100000a010a01,0x1010101010101010000000000000000) (.nd (1948,false,[(4,0,3,1),(2,0,0,1),(0,0,0,1)],0x1a0a00000b0a00001a0a00000c0a0c01,0x1a1a1a010b1a0b010000000000000000) (.nd (1946,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb0a0b010000000000000000) (.nd (1945,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a0000000000000000) .e .e) (.nd (1947,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a0000000000000000) .e .e)) (.nd (1950,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb000000000000000c0a0c01,0xb0a0b010000000000000000) (.nd (1949,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000b00) .e .e) (.nd (1951,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000000) .e .e))) (.nd (1963,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000b00) (.nd (1961,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) (.nd (1954,false,[(7,1,0,2),(0,0,0,1),(0,0,0,0)],0x4202420113021301420200000c020c01,0x22220101222201010000000000000000) .e .e) (.nd (1962,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb1a0b01000000000c000c00) .e .e)) (.nd (1969,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0xb000b00000000000c3a0c1b,0x2a0b1b0b0000000000000000) (.nd (1968,false,[(0,0,0,0)],0x101010100010000010100000a010a01,0x1010101010101010000000000000000) .e .e) .e))) (.nd (2055,false,[(2,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a2a1b012a2a1b01,0x2a0b010b000c0000) (.nd (1978,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb0a0b01000000000c000000) (.nd (1976,false,[(4,0,5,1),(2,0,0,1),(0,0,0,1)],0xa0a0a01000a00000a0a0a000c0a0c01,0x1a1a1a010b1a0b011a1a00000c1a0000) (.nd (1971,false,[(0,2,0,1),(0,0,0,1),(0,0,0,1)],0xb000000000000000c3a0c1b,0x2a0b1b0b0000000000000000) .e .e) (.nd (1977,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000000) .e .e)) (.nd (2053,false,[(2,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a1a0b011a1a0b01,0x1a0b010b000c000c) (.nd (1979,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000000) .e .e) .e)) (.nd (2071,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0x1010101010101001b2a1b011b2a1b01,0x101010101010000010b010b010c0000) (.nd (2063,false,[(2,3,1,0),(0,0,1,0),(0,0,1,0)],0x2a2a1b012a2a1b01,0x320b010b000c0000) (.nd (2061,false,[(2,3,1,0),(0,3,1,0),(0,0,1,0)],0x1212030112120301,0x1a0b010b000c000c) .e .e) (.nd (2069,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0x1010101010101011b2a1b011b2a1b01,0x101010101010101010b010b010c010c) .e .e)) (.nd (2079,false,[(2,4,1,0),(0,0,1,0),(0,0,1,0)],0x2a2a1b012a2a1b01,0x3a0b3a0b000c0000) (.nd (2077,false,[(2,4,1,0),(0,3,1,0),(0,0,1,0)],0x1212030112120301,0x220b220b000c000c) .e .e) .e)))) (.nd (2127,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b0000) (.nd (2119,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0x2a0b1b0b000c0000) (.nd (2115,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a0b1b0b1a0c1b0c,0x1a1b0b1b00000000) (.nd (2112,false,[(0,4,1,0),(0,4,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0x21a031b00000000) (.nd (2105,false,[(1,5,0,0),(0,0,0,0)],0x202010102020101,0x22122201000b0000) .e .e) (.nd (2113,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xa0b0b0b00000000) .e .e)) (.nd (2117,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xa0b0b0b000c000c) (.nd (2116,false,[(2,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a0b010b1a0c010c,0x1a1a0b0100000000) .e .e) (.nd (2118,false,[(1,7,2,0),(0,2,1,0),(0,0,0,0)],0x125201011252010112130113120c010c,0x32320101000000001232130100000000) .e .e))) (.nd (2124,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb000b2a0c010c,0xb1a0b0100000000) (.nd (2121,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a00000000) (.nd (2120,false,[(0,4,1,0),(0,4,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb1a0b1b00000000) .e .e) (.nd (2123,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a00000000) .e .e)) (.nd (2126,false,[(1,5,2,0),(0,1,1,0),(0,1,1,0)],0xa3a01010a3a01010a0b010b0a0c010c,0x1a1a010100000000031a030100000000) (.nd (2125,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) .e .e) .e))) (.nd (2134,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101000000000101010100000000) (.nd (2131,false,[(0,6,1,9),(0,0,1,1),(0,0,1,0)],0x1a0a1a1a1a0a1a1a1a0b1b001a0c1b0c,0x3a3a3a3a000000003a0b3a0b00000000) (.nd (2129,false,[(0,4,1,3),(0,4,1,3),(0,0,1,0),(0,0,1,0)],0x1a2a13231a2a13231a0c1c0c1a0d1c0d,0x2a2a2323000000002a0c230c00000000) (.nd (2128,false,[(0,4,1,5),(0,4,1,5),(0,0,1,1),(0,0,1,0)],0x2a2a2b2b2a2a2b2b2a0c2c0c2a0d2c0d,0x3a3a3b3b000000003a3a3b1c00000000) .e .e) (.nd (2130,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101000000000101010100000000) .e .e)) (.nd (2133,false,[(0,4,1,5),(0,4,1,5),(0,0,1,1),(0,0,1,0)],0x1a1a1b1b1a1a1b1b1a001c001a0d1c0d,0x2a2a2b2b2a2a2b2b2a0c2b0c2a0d2b0d) (.nd (2132,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101000000000101010100000000) .e .e) .e)) (.nd (2140,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb00002a0c010c,0xb1a0b0100000000) (.nd (2137,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a00000000) (.nd (2136,false,[(0,4,1,0),(0,4,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xb1a0b1b00000000) .e .e) (.nd (2139,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a00000000) .e .e)) (.nd (2143,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b0000) (.nd (2141,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b000b) .e .e) .e))))
-def cpm9 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (1944,false,[(4,0,3,1),(2,0,0,1),(0,0,0,1)],0x1a0a1a010b0a00001a0a00000c0a0c01,0x1a1a1a010b1a0b010000000000000000) cps7 cps8
-def cps10 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (2255,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b0000) (.nd (2181,false,[(1,7,2,0),(1,7,2,0),(0,3,1,0),(0,0,0,0)],0x23230101232201010b230c010b220c01,0x34301010343010103140114030d010d) (.nd (2160,false,[(0,6,1,5),(0,6,1,5),(0,0,1,0),(0,0,1,0)],0x2232233322322333220c2c0c220d2c0d,0x4242434300000000423a431c00000000) (.nd (2152,false,[(0,4,1,0),(0,4,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0x21a031b001a001b) (.nd (2146,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101000000000101010100000000) (.nd (2145,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xb000b0a0c0b0c,0xa0b0b0b00000000) .e .e) (.nd (2147,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xb00001a0c1b0c,0x1a1b1b1b00000000) .e .e)) (.nd (2154,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101000100010101010100010001) (.nd (2153,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) .e .e) (.nd (2155,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b000b) .e .e))) (.nd (2169,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b0000) (.nd (2162,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101000000000101010100000000) (.nd (2161,false,[(0,4,1,3),(0,4,1,3),(0,0,1,0),(0,0,1,0)],0x1a2a13231a2a13231a0c1c0c1a0d1c0d,0x2a2a2323000000002a0c230c00000000) .e .e) (.nd (2168,false,[(0,4,1,0),(0,4,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0x1a1a1a1b001a0000) .e .e)) (.nd (2171,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b0000) (.nd (2170,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101000100000101010100010000) .e .e) .e))) (.nd (2245,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0x2a0b1b0b000c000c) (.nd (2241,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0x2a0b1b0b00000000) (.nd (2199,false,[(0,0,1,0),(0,0,1,0)],0x101010101010101000000001a011a01,0x101010101010000010a010a010b0000) (.nd (2197,false,[(0,0,1,0),(0,0,0,0)],0x1010101010101010000000022012201,0x10101010101010101120112010b010b) .e .e) (.nd (2240,false,[(0,4,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b2b0b2a0c2b0c,0x3a3a1b1b00000000) .e .e)) (.nd (2244,false,[(2,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b010b2a0c010c,0x2a2a1b0100000000) (.nd (2243,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0x2a0b1b0b00000000) .e .e) .e)) (.nd (2251,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a00000000) (.nd (2248,false,[(0,4,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b2b0b2a0c2b0c,0xb3a0b1b00000000) (.nd (2247,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0x2a0b1b0b000c0000) .e .e) (.nd (2249,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a00000000) .e .e)) (.nd (2253,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) (.nd (2252,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb000b2a0c010c,0xb1a0b0100000000) .e .e) .e)))) (.nd (2275,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0xb00002a0c1b0c,0x2a0b1b0b00000000) (.nd (2268,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb00002a0c010c,0xb1a0b0100000000) (.nd (2264,false,[(0,4,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b2b0b2a0c2b0c,0xb3a0b1b00000000) (.nd (2260,false,[(0,0,0,0)],0x10101010101000001000000010a010a,0x1010101000000000101010100000000) (.nd (2258,false,[(0,0,0,0)],0x10101010101000001000000010a010a,0x1010101000000000101010100000000) .e .e) (.nd (2262,false,[(0,0,0,0)],0x10101010101000001000000010a010a,0x1010101000000000101010100000000) .e .e)) (.nd (2266,true,[(10,0,1,3),(0,0,1,0),(0,0,0,0)],0x620282026202000062130000620c820c,0x52525222000000001352132200000000) (.nd (2265,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a00000000) .e .e) (.nd (2267,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a00000000) .e .e))) (.nd (2272,false,[(2,2,1,0),(0,0,1,0),(0,0,1,0)],0x3a0b2b0b3a0c2b0c,0x3a3a2b1b00000000) (.nd (2270,false,[(4,0,1,3),(0,0,1,0),(0,0,0,0)],0x320200003202000032130000320c010c,0x22222201000000001322130100000000) (.nd (2269,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b000b) .e .e) (.nd (2271,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b0000) .e .e)) (.nd (2274,false,[(0,0,0,0)],0x10101010101000001000000010a010a,0x1010101000000000101010100000000) (.nd (2273,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0xb000b2a0c1b0c,0x2a0b1b0b00000000) .e .e) .e))) (.nd (2297,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b0000) (.nd (2283,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b000b) (.nd (2281,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) (.nd (2280,false,[(0,4,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b2b0b2a0c2b0c,0x1a3a1b1b003a001b) .e .e) (.nd (2282,false,[(0,0,0,0)],0x10101010101010101000000010a010a,0x1010101000100010101010100010001) .e .e)) (.nd (2296,false,[(0,4,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b2b0b2a0c2b0c,0x3a3a3a1b003a0000) (.nd (2290,false,[(0,0,0,0)],0x10101010101000001000000010a010a,0x1010101000000000101010100000000) .e .e) .e)) (.nd (2311,false,[(0,4,1,0),(0,0,1,0),(0,0,1,0)],0x3a3a1b1b3a3a1b1b,0x2a0b2b0b000c0000) (.nd (2299,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b0000) (.nd (2298,false,[(0,0,0,0)],0x10101010101010001000000010a010a,0x1010101000100000101010100010000) .e .e) (.nd (2309,false,[(0,4,1,0),(0,4,1,0),(0,0,1,0)],0x21a031b021a031b,0xa0b0b0b000c000c) .e .e)) (.nd (2319,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a001b2a2a1b1b,0x1a0b1b0b000c0000) (.nd (2317,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a001b0a1a0b1b,0xa0b0b0b000c000c) .e .e) .e))))
-def cps11 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (2401,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xb000b0a0c0b0c,0xa0b0b0b000c000c) (.nd (2381,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) (.nd (2372,false,[(0,0,0,0)],0x1010101010a010a,0x101010100010001) (.nd (2368,false,[(0,0,0,0)],0x1010101010a010a,0x101010100010001) (.nd (2347,false,[(2,0,5,0),(0,0,2,0)],0x22000032224232,0x2020202000b000b) (.nd (2327,false,[(0,0,1,0),(0,0,1,0)],0x101010101010100000000001a1a1a1a,0x101010101010000010a010a010b0000) .e .e) (.nd (2363,false,[(2,0,3,0),(0,0,2,0)],0x12000022123222,0x2020202000b0000) .e .e)) (.nd (2370,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101010101010101) (.nd (2369,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xa0b0b0b000c000c) .e .e) (.nd (2371,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0x2a0b1b0b000c000c) .e .e))) (.nd (2377,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) (.nd (2374,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101010101010101010100010001) (.nd (2373,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xa0b0b0b000c000c) .e .e) (.nd (2375,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0x2a0b1b0b000c000c) .e .e)) (.nd (2380,false,[(1,5,0,0),(0,1,0,0)],0x2200010a0b010b,0x12120b0100120001) (.nd (2379,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) .e .e) .e))) (.nd (2390,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010101010101000100) (.nd (2386,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010101010101000100) (.nd (2383,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) (.nd (2382,false,[(1,7,4,0),(0,1,2,0),(0,0,2,0)],0x1a6a011b1a6a01141a1a01011a0c010c,0x2a2a0b012a2a0101022a04010c2a0c01) .e .e) (.nd (2384,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101000100010101010100010001) .e .e)) (.nd (2389,false,[(0,0,1,0),(0,0,1,0)],0x101010101010101000000001a0b1a0b,0x101010101010101010a010a010b010b) (.nd (2388,false,[(0,0,0,0)],0x10101010000000000000000010a010a,0x1010101000100010101010100000000) .e .e) .e)) (.nd (2397,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b000b) (.nd (2393,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) (.nd (2391,false,[(0,0,1,0),(0,0,1,0)],0x101010101010100000000001a0b1a0b,0x101010101010001010a010a010b0000) .e .e) (.nd (2395,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b0000) .e .e)) (.nd (2400,false,[(0,0,0,0)],0x1010101010a010a,0x101010100010001) (.nd (2399,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b0000) .e .e) .e)))) (.nd (2447,false,[(0,2,5,5),(0,0,1,2),(0,0,1,0)],0x324232423242324232421b4232421b42,0x1212121212121212120b120b0c0c0000) (.nd (2416,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101000100010101010100010001) (.nd (2409,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) (.nd (2403,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0xb00002a0c1b0c,0x2a0b1b0b000c0000) (.nd (2402,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010101010101000100) .e .e) (.nd (2408,false,[(0,0,0,0)],0x1010101010a010a,0x101010100010001) .e .e)) (.nd (2411,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b000b) (.nd (2410,false,[(0,6,3,1),(0,0,3,1),(0,0,3,1),(0,0,0,1)],0x3a3a3b0b3a0c3b0c000000003a0d3b0d,0xa4a0b1b0c4a0c1c0a4a0b1b0d4a0d1c) .e .e) .e)) (.nd (2425,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) (.nd (2418,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010101010101000100) (.nd (2417,false,[(0,6,3,5),(0,6,3,5),(0,0,1,0),(0,0,1,0)],0x1a3a13331a3a13331a0c1c0c1a0d1c0d,0x2a2a23232a2a23232a0c230c2a0d230d) .e .e) (.nd (2424,false,[(0,0,0,0)],0x1010101010a010a,0x101010100010001) .e .e)) (.nd (2445,false,[(0,2,3,3),(0,2,3,3),(0,2,1,0),(0,0,1,0)],0x223223332232233322320c3322320c33,0x1212131312121313120c130c0d0d0d0d) (.nd (2427,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b0000) .e .e) .e))) (.nd (2497,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0x2a0b1b0b000c0000) (.nd (2488,false,[(0,0,0,1),(0,0,0,1)],0x10101010000000001010101011a0101,0x10101010a010a01010101010b010000) (.nd (2455,false,[(0,0,1,0),(0,0,1,0)],0x101010101010101000000001a011a01,0x101010101010101010a010a010b0000) (.nd (2453,false,[(0,0,1,0),(0,0,0,0)],0x1010101010101010000000022012201,0x10101010101010101120112010b010b) .e .e) (.nd (2475,false,[(2,0,5,5),(0,0,0,1),(0,0,0,0)],0x42320000423200004232000042325242,0x1212021213121312121212120c0c0c0c) .e .e)) (.nd (2496,false,[(0,0,0,0)],0x1010101010a010a,0x101010100010000) (.nd (2491,false,[(2,0,3,3),(0,0,0,1),(0,0,0,0)],0x32220000322200003222000032224232,0x1212120013121312121212120c0c0000) .e .e) .e)) (.nd (2501,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a1b0b1b1a0c0b0c,0x1a0b1b0b000c000c) (.nd (2499,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0x2a0b1b0b000c0000) (.nd (2498,false,[(0,0,0,0)],0x10101010101010001010101010a010a,0x1010101010100000101010101010000) .e .e) (.nd (2500,false,[(0,0,0,0)],0x1010101010a010a,0x101010100010000) .e .e)) (.nd (2503,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a0b1b0b2a0c1b0c,0x2a0b1b0b000c0000) (.nd (2502,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101010101000101010100010000) .e .e) .e))))
-def cpm12 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (2325,false,[(0,0,1,0),(0,0,1,0)],0x101010101010101000000001a1a1a1a,0x101010101010101010a010a010b010b) cps10 cps11
-def cpm13 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (2144,false,[(0,4,1,0),(0,4,1,0),(0,0,1,0)],0xa0b0b0b0a0c0b0c,0xa1a0b1b00000000) cpm9 cpm12
-def cpm14 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (1795,false,[(0,0,0,0)],0x10101010a010a01,0x101010100000000) cpm6 cpm13
-def cps15 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (2565,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb000b000c000c) (.nd (2527,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b0000) (.nd (2518,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101000101010101000000) (.nd (2512,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101000100000101010100010000) (.nd (2509,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) (.nd (2507,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b0000) .e .e) (.nd (2511,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b0000) .e .e)) (.nd (2516,false,[(0,0,0,0)],0x10101010000000000000000010a010a,0x1010101000100000101010100000000) (.nd (2514,false,[(0,0,0,0)],0x10101010101010000000000010a010a,0x1010101010100000101010101000000) .e .e) (.nd (2517,false,[(0,0,1,0),(0,0,1,0)],0x101010101010101000000001a0b1a0b,0x101010101010101010a010a010b010b) .e .e))) (.nd (2524,false,[(4,0,3,0),(0,0,0,0)],0x20000320b010b,0x1212120100120000) (.nd (2521,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b0000) (.nd (2519,false,[(0,0,1,0),(0,0,1,0)],0x101010101010100000000001a0b1a0b,0x101010101010000010a010a010b0000) .e .e) (.nd (2523,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b0000) .e .e)) (.nd (2526,true,[(8,0,5,7),(0,0,0,2)],0x520200005202000052020000520b010b,0x2222220122222200222222010b220000) (.nd (2525,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b000b) .e .e) .e))) (.nd (2539,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b000b) (.nd (2531,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0xb00002a0c1b0c,0x2a0b1b0b000c0000) (.nd (2529,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0xb000b2a0c1b0c,0x2a0b1b0b000c0000) (.nd (2528,false,[(0,0,0,0)],0x1010101010a010a,0x101010100010000) .e .e) (.nd (2530,false,[(0,0,0,0)],0x10101010101010000000000010a010a,0x1010101010100000101010101000000) .e .e)) (.nd (2537,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b000b) (.nd (2536,false,[(0,0,0,0)],0x1010101010a010a,0x101010100010001) .e .e) .e)) (.nd (2553,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b0000) (.nd (2546,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010101010101000000) (.nd (2544,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101000100000101010100010000) .e .e) (.nd (2552,false,[(0,0,0,0)],0x1010101010a010a,0x101010100010000) .e .e)) (.nd (2561,false,[(1,5,0,0),(0,2,0,0)],0xa0a03010b0a0b01,0x1a0001000b000b) (.nd (2555,false,[(0,0,1,0),(0,0,1,0)],0xa00001a0b1a0b,0xa0a0a0a000b0000) .e .e) .e)))) (.nd (2588,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010001) (.nd (2580,false,[(0,0,0,0)],0x101010100000000010101010a010a01,0x1010101000100010101010100010001) (.nd (2575,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb000b000c000c) (.nd (2569,false,[(1,5,0,0),(0,2,0,0)],0xa0a03010b0a0b01,0x1a0001000b000b) (.nd (2567,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb000b000c000c) .e .e) (.nd (2573,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb000b000c000c) .e .e)) (.nd (2577,false,[(1,5,0,0),(0,2,0,0)],0xa0a03010b0a0b01,0x1a0001000b000b) (.nd (2576,false,[(0,0,0,0)],0x10101010a010a01,0x1000100010001) .e .e) (.nd (2578,false,[(0,0,0,0)],0x101010101010101010101010a010a01,0x1010101010101010101010101010101) .e .e))) (.nd (2584,false,[(0,0,0,0)],0x10101010a010a01,0x1000100010001) (.nd (2582,false,[(0,0,0,0)],0x101010101010101010101010a010a01,0x1010101010101010101010101010101) (.nd (2581,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb000b000c000c) .e .e) (.nd (2583,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb000b000c000c) .e .e)) (.nd (2586,false,[(1,9,0,6),(0,0,0,1),(0,0,0,0)],0x202020113021301020201010c020c01,0x2232220113321301123212010c320c01) (.nd (2585,false,[(1,5,0,0),(0,2,0,0)],0xa0a03010b0a0b01,0x1a0001000b000b) .e .e) .e))) (.nd (2610,false,[(0,0,0,0)],0x101010101010101010101010a010a01,0x1010101010101010101010101010101) (.nd (2601,false,[(1,5,0,0),(0,2,0,0)],0xa0a03010b0a0b01,0x1a0001000b000b) (.nd (2591,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb000b000c000c) (.nd (2589,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb000b000c000c) .e .e) (.nd (2593,false,[(1,5,0,0),(0,2,0,0)],0xa0a03010b0a0b01,0x1a0001000b000b) .e .e)) (.nd (2609,false,[(1,5,0,0),(0,2,0,0)],0xa0a03010b0a0b01,0x1a0001000b000b) (.nd (2608,false,[(0,0,0,0)],0x10101010a010a01,0x1000100010001) .e .e) .e)) (.nd (2693,false,[(1,5,2,0),(1,5,2,0),(0,2,1,0),(0,1,1,0)],0x1313010113120101041304010d120d01,0x333010103330101030c010c030d010d) (.nd (2617,false,[(1,5,0,0),(0,2,0,0)],0xa0a03010b0a0b01,0x1a0001000b000b) (.nd (2616,false,[(0,0,0,0)],0x10101010a010a01,0x1000100010001) .e .e) (.nd (2689,false,[(1,7,4,0),(0,1,2,0),(0,0,2,0)],0x2a2a0b012a2a0101022a04010c2a0c01,0x1a6a011b1a6a01141a1a01011a0c010c) .e .e)) (.nd (2699,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) (.nd (2697,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) .e .e) .e))))
-def cps16 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (2825,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) (.nd (2717,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) (.nd (2710,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10001000000000001000100) (.nd (2706,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10001000000000001000100) (.nd (2704,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10001000000000001000100) (.nd (2703,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) .e .e) (.nd (2705,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10001000000000001000100) .e .e)) (.nd (2708,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10001000000000001000100) (.nd (2707,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10001000000000001000100) .e .e) (.nd (2709,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10001000000000001000100) .e .e))) (.nd (2714,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) (.nd (2712,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) (.nd (2711,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10001000000000001000100) .e .e) (.nd (2713,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) .e .e)) (.nd (2716,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) (.nd (2715,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) .e .e) .e))) (.nd (2738,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10101010000000001000100) (.nd (2731,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) (.nd (2719,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) (.nd (2718,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) .e .e) (.nd (2729,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) .e .e)) (.nd (2737,false,[(4,4,0,3),(0,4,0,3),(0,4,0,3),(0,0,0,0)],0x3220401000000000d220d01,0x131314140000000013001400) (.nd (2736,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010101010100010001000100) .e .e) .e)) (.nd (2747,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) (.nd (2745,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) (.nd (2744,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) .e .e) (.nd (2746,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) .e .e)) (.nd (2823,false,[(0,4,1,0),(0,0,1,0),(0,0,1,0)],0xb3a0b1b0c3a0c1b,0x2a0b2b0b000c000c) (.nd (2821,false,[(0,4,1,0),(0,4,1,0),(0,0,1,0)],0xb1a0b1b0c1a0c1b,0xa0b0b0b000c000c) .e .e) .e)))) (.nd (2851,false,[(0,0,0,0)],0x100000a010a01,0x101010100000000) (.nd (2838,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010101010101010101000100) (.nd (2832,false,[(0,0,0,0)],0x101010100000000010101010a010a01,0x1010101000100010101010100010001) (.nd (2829,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a001b0c1a0c1b,0xa0b0b0b000c000c) (.nd (2827,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) .e .e) (.nd (2831,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a001b0c2a0c1b,0x1a0b1b0b000c0000) .e .e)) (.nd (2836,false,[(0,0,0,0)],0x101010100000000000000000a010a01,0x1010101000100010101010100000000) (.nd (2834,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010101010101010101000100) .e .e) (.nd (2837,false,[(0,0,1,0),(0,0,1,0)],0x101010101010101000000000b1a0b1a,0x101010101010101010a010a010b010b) .e .e))) (.nd (2843,false,[(0,0,0,0)],0x100000a010a01,0x101010100000000) (.nd (2840,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010001) (.nd (2839,false,[(0,0,1,0),(0,0,0,0)],0x101010101010101000000000b220b22,0x10101010101010101120112010b0100) .e .e) (.nd (2841,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) .e .e)) (.nd (2849,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) (.nd (2844,false,[(0,0,0,0)],0x100000a010a01,0x101010100000000) .e .e) .e))) (.nd (2953,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) (.nd (2872,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010001) (.nd (2864,false,[(0,0,0,0)],0x101010100000000010101010a010a01,0x1010101000100010101010100010001) (.nd (2859,false,[(2,0,5,0),(0,0,2,0)],0x2200000b220b32,0x2020202000b000b) .e .e) (.nd (2866,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010101010101010101000100) .e .e)) (.nd (2875,false,[(2,0,3,0),(0,0,2,0)],0x1200000b120b22,0x2020202000b0000) (.nd (2874,false,[(6,0,9,1),(0,0,0,1),(0,0,0,1)],0x3a3a0a010b3a0b01000000000c3a0c01,0xa1a0a010b1a0b010a1a0a010c1a0c00) .e .e) .e)) (.nd (2960,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010101010100010001000100) (.nd (2957,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) (.nd (2955,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) .e .e) (.nd (2959,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) .e .e)) (.nd (2964,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010101010100010001000100) (.nd (2962,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10101010000000001000100) .e .e) .e))))
-def cpm17 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (2701,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000b00000000000c000c00) cps15 cps16
-def cps18 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (3142,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) (.nd (3000,false,[(0,0,0,1),(0,0,0,1)],0x101010100000000010101010b1a0b01,0x10101010a010a01010101010b010001) (.nd (2975,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000000) (.nd (2970,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb1a0b01000000000c000c00) (.nd (2967,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10101010000000001000100) (.nd (2966,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10101010000000001000100) .e .e) (.nd (2969,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) .e .e)) (.nd (2973,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000b00) (.nd (2971,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000000) .e .e) (.nd (2974,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb000000000000000c1a0c01,0xb1a0b01000000000c000000) .e .e))) (.nd (2992,false,[(0,0,0,0)],0x101010100000000000000000a010a01,0x1010101010101010100010000000000) (.nd (2985,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) (.nd (2977,true,[(0,8,7,5),(0,8,7,5),(0,0,2,0)],0x252035302520353025203530c520c53,0x222223232222232322222323220c230c) .e .e) (.nd (2987,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000b00) .e .e)) (.nd (2994,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10101010000000001000100) (.nd (2993,false,[(0,4,0,3),(0,4,0,3),(0,0,0,0)],0x2000300000000000c320c33,0x121213130000000012001300) .e .e) .e))) (.nd (3130,false,[(6,0,5,1),(6,0,5,1),(0,0,0,1),(0,0,0,0)],0x23230101232301012322010123220101,0x1303130114031401130300000d030000) (.nd (3112,false,[(0,0,0,1),(0,0,0,0)],0x1010101000000000101010122010101,0x101010112011201010101010b010b01) (.nd (3002,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb1a0b01000000000c000c00) (.nd (3001,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) .e .e) (.nd (3003,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000000) .e .e)) (.nd (3128,false,[(0,0,0,1),(0,0,0,1)],0x101010100000000010101011a010101,0x10101010a010a01010100000b010000) (.nd (3114,false,[(1,5,0,2),(1,5,0,2),(0,3,0,1),(0,0,0,1)],0x3030101030301010302010103020101,0x31301010c130c01031301010d130d01) .e .e) .e)) (.nd (3139,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) (.nd (3137,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) (.nd (3136,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) .e .e) (.nd (3138,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) .e .e)) (.nd (3141,false,[(0,4,1,5),(0,4,1,5),(0,0,1,1),(0,0,1,0)],0x2a2a2b2b2a2a2b2b2a0c2b0c2a0d2b0d,0x1a1a1b1b1a1a1b1b1a001c001a001c00) (.nd (3140,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) .e .e) .e)))) (.nd (3158,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) (.nd (3151,false,[(0,2,0,5),(0,0,0,2)],0x2200220000000000220b220b,0x2020202000000000b000000) (.nd (3147,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) (.nd (3145,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) (.nd (3144,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) .e .e) (.nd (3146,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) .e .e)) (.nd (3149,false,[(0,2,0,3),(0,2,0,3),(0,0,0,2)],0x1200130000000000120c130c,0x2020303000000000c000c00) (.nd (3148,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) .e .e) (.nd (3150,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) .e .e))) (.nd (3155,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) (.nd (3153,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) (.nd (3152,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) .e .e) (.nd (3154,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) .e .e)) (.nd (3157,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) (.nd (3156,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) .e .e) .e))) (.nd (3166,false,[(0,0,0,0)],0x100000000000000010a010a,0x10101010000000000000000) (.nd (3162,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) (.nd (3160,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) (.nd (3159,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000000) .e .e) (.nd (3161,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) .e .e)) (.nd (3164,false,[(0,0,0,0)],0x10100000101000001000000010a010a,0x1010101010101010000000000000000) (.nd (3163,false,[(0,0,0,0)],0x100000000000000010a010a,0x10101010000000000000000) .e .e) .e)) (.nd (3171,false,[(0,0,0,0)],0x10100000101000001000000010a010a,0x1010101010101010000000000000000) (.nd (3169,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) (.nd (3168,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) .e .e) (.nd (3170,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) .e .e)) (.nd (3179,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a000000000000001a0c2a0c,0xb0a0b0a000000000c000c00) (.nd (3178,false,[(4,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a1a0101000000001a0c010c,0xb0a0b01000000000c000c00) .e .e) .e))))
-def cps19 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (3281,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) (.nd (3265,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) (.nd (3240,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x10101011b2a0101010101011b2a0101,0x10101010b010b01010101010c010c01) (.nd (3194,false,[(4,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a1a0101000000001a0c010c,0xb0a0b01000000000c000000) (.nd (3186,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) (.nd (3185,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) .e .e) (.nd (3187,false,[(0,0,0,0)],0x100000000000000010a010a,0x10101010000000000000000) .e .e)) (.nd (3213,false,[(4,2,0,3),(0,2,0,3),(0,2,0,3),(0,0,0,2)],0x133214010000000013321401,0x3030404000000000d000d00) (.nd (3195,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a000000000000001a0c2a0c,0xb0a0b0a000000000c000000) .e .e) (.nd (3215,false,[(6,2,0,5),(0,2,0,5),(0,0,0,2)],0x235223010000000023522301,0x3030303000000000c000000) .e .e))) (.nd (3258,false,[(2,2,0,1),(0,0,0,1),(0,0,0,1)],0x1a1a0101000000001a1a0101,0xb1a0b01000000000c000000) (.nd (3243,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x1b2a2b01000000001b2a2b01,0xc0b0c0b000000000d000d00) (.nd (3242,false,[(4,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a0a0101000000001a0a0101,0xb0a0b01000000000c000c00) .e .e) (.nd (3256,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0x10101011b1a0101010101001b1a0101,0x10101010b010b01010100000c010000) .e .e)) (.nd (3264,false,[(0,0,0,0)],0x10101010101000001000000010a010a,0x1010101010101010000000000000000) (.nd (3259,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x1b2a2b01000000001b2a2b01,0xc0b0c0b000000000d000000) .e .e) .e))) (.nd (3274,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) (.nd (3270,false,[(0,0,0,0)],0x10101010101000001000000010a010a,0x1010101010101010000000000000000) (.nd (3267,false,[(0,0,0,0)],0x10101010101000001000000010a010a,0x1010101010101010000000000000000) (.nd (3266,false,[(0,0,0,0)],0x10101010101010101000000010a010a,0x1010101010101010000000000000000) .e .e) (.nd (3268,false,[(0,0,0,0)],0x10101010101000001000000010a010a,0x1010101010101010000000000000000) .e .e)) (.nd (3273,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) (.nd (3272,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) .e .e) .e)) (.nd (3278,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) (.nd (3276,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) (.nd (3275,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) .e .e) (.nd (3277,false,[(0,2,0,3),(0,2,0,3),(0,0,0,2)],0x1200130000000000120c130c,0x2020303000000000c000c00) .e .e)) (.nd (3280,false,[(0,0,0,0)],0x10101010101010101000000010a010a,0x1010101010101010000000000000000) (.nd (3279,false,[(0,2,0,5),(0,0,0,2)],0x2200220000000000220b220b,0x2020202000000000b000000) .e .e) .e)))) (.nd (3298,false,[(0,0,0,0)],0x10101010101010101000000010a010a,0x1010101010101010000000000000000) (.nd (3289,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) (.nd (3285,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) (.nd (3283,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) (.nd (3282,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) .e .e) (.nd (3284,false,[(0,0,0,0)],0x10101010101010101000000010a010a,0x1010101010101010000000000000000) .e .e)) (.nd (3287,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000000) (.nd (3286,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) .e .e) (.nd (3288,false,[(0,0,0,0)],0x10101010101000001000000010a010a,0x1010101010101010000000000000000) .e .e))) (.nd (3294,false,[(0,0,0,0)],0x100000000000000010a010a,0x10101010000000000000000) (.nd (3291,false,[(0,0,0,0)],0x100000000000000010a010a,0x10101010000000000000000) (.nd (3290,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) .e .e) (.nd (3292,false,[(0,0,0,0)],0x10100000101000001000000010a010a,0x1010101010101010000000000000000) .e .e)) (.nd (3297,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) (.nd (3296,false,[(0,0,0,0)],0x10101010101000001000000010a010a,0x1010101010101010000000000000000) .e .e) .e))) (.nd (3315,false,[(0,0,0,0)],0x100000000000000010a010a,0x10101010000000000000000) (.nd (3312,false,[(0,0,0,0)],0x10101010101000001000000010a010a,0x1010101010101010000000000000000) (.nd (3306,true,[(8,0,0,1),(0,0,0,1),(0,0,0,0)],0x4202620200000000420c620c,0x13321312000000000c000c00) (.nd (3299,false,[(0,0,0,0)],0x10100000101000001000000010a010a,0x1010101010101010000000000000000) .e .e) (.nd (3307,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a000000000000001a0c2a0c,0xb0a0b0a000000000c000c00) .e .e)) (.nd (3314,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000000000000) (.nd (3313,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) .e .e) .e)) (.nd (3341,false,[(0,2,1,3),(0,2,1,3),(0,0,0,0)],0x220023000022002322222323,0x12121313121313130c0c0c0c) (.nd (3323,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a000000000000001a0c2a0c,0xb0a0b0a000000000c000000) (.nd (3322,true,[(8,0,0,1),(0,0,0,1),(0,0,0,0)],0x4202620200000000420c620c,0x13321312000000000c000000) .e .e) (.nd (3333,false,[(0,4,1,5),(0,4,1,5),(0,0,1,1),(0,0,1,0)],0x3a3a3b3b000000003a3a3b1c3a3a3b1c,0x2a2a2b2b2a2a2b2b2a0c2c0c2a0d2c0d) .e .e)) (.nd (3349,false,[(0,0,1,0),(0,0,1,0)],0x10101010101010100000000011a011a,0x101010101010101010a010a010b010b) (.nd (3343,false,[(0,2,3,5),(0,2,3,5),(0,0,0,0)],0x330033000032003333323333,0x13131313121313130c0c0000) .e .e) .e))))
-def cpm20 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (3184,false,[(0,0,0,0)],0x10101010101010101000100010a010a,0x1010101010101010000000000000000) cps18 cps19
-def cpm21 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (2965,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10101010000000001000100) cpm17 cpm20
-def cps22 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (3424,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101010101010101010100010001) (.nd (3405,false,[(0,2,0,3),(0,2,0,3),(0,0,0,2)],0x1200130000000000120c130c,0x2020303000000000c000c00) (.nd (3394,false,[(0,0,0,0)],0x10101010101010101010101010a010a,0x1010101010101010101010101010101) (.nd (3384,false,[(0,0,0,1),(0,0,0,1)],0x101010100000000010101011a010101,0x10101010a010a01010101010b010000) (.nd (3370,false,[(3,7,0,4),(0,3,0,1),(0,0,0,1)],0x2020101020201010000000002020101,0x121201010b120b01121201010c120c01) (.nd (3368,false,[(0,0,0,1),(0,0,0,0)],0x1010101000000000101010122010101,0x101010112011201010101010b010b01) .e .e) (.nd (3371,false,[(2,0,5,3),(2,0,5,3),(0,0,0,0)],0x320000000033000032334243,0x13121312131313130c0c0c0c) .e .e)) (.nd (3387,false,[(2,0,3,1),(2,0,3,1),(0,0,0,0)],0x220000000023000022233233,0x13121312131313130c0c0000) (.nd (3386,false,[(4,0,5,1),(0,0,0,1),(0,0,0,1)],0x1a1a01011a1a0101000000001a1a0101,0xa0a0a010b0a0b010a0a0a010c0a0000) .e .e) (.nd (3392,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101010101010101010100010001) .e .e))) (.nd (3401,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) (.nd (3397,false,[(0,4,1,3),(0,4,1,3),(0,0,1,0),(0,0,1,0)],0x2a2a2323000000002a0c230c2a0d230d,0x1a2a13231a2a13231a0c1c0c1a0d1c0d) (.nd (3396,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101010101010101010100010001) .e .e) (.nd (3398,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101010101010101010100010001) .e .e)) (.nd (3404,false,[(1,5,0,4),(1,5,0,2),(0,2,0,0)],0x1a2a01331a2201241a1b01011a0c010c,0x1a1a1b010a1a01010b0b04010c0b0c01) (.nd (3403,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) .e .e) .e))) (.nd (3412,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010100010001000100) (.nd (3409,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) (.nd (3407,false,[(0,2,0,5),(0,0,0,2)],0x2200220000000000220b220b,0x2020202000000000b000000) (.nd (3406,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) .e .e) (.nd (3408,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010100010001000100) .e .e)) (.nd (3411,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) (.nd (3410,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) .e .e) .e)) (.nd (3417,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) (.nd (3414,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) (.nd (3413,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) .e .e) (.nd (3415,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) .e .e)) (.nd (3422,false,[(0,0,0,0)],0x100000000000000010a010a,0x10101010000000000000000) (.nd (3419,false,[(0,0,0,0)],0x100000000000000010a010a,0x10101010000000000000000) .e .e) .e)))) (.nd (3498,false,[(4,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a1a0101000000001a1a0101,0xb0a0b01000000000c000c00) (.nd (3443,false,[(0,0,0,0)],0x100000000000000010a010a,0x10101010000000000000000) (.nd (3435,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a000000000000001a0c2a0c,0xb0a0b0a000000000c000c00) (.nd (3432,false,[(0,0,0,1),(0,0,0,1)],0x101010100000000010101011a0b010b,0x10101010a010a01010101010b010b01) (.nd (3426,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010101010101000100) .e .e) (.nd (3434,false,[(0,4,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b2b0b000000002a0c2b0c,0xb3a0b1b000000000c000c00) .e .e)) (.nd (3441,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) (.nd (3440,false,[(0,0,0,0)],0x10101010000000000000000010a010a,0x1010101010101010100010000000000) .e .e) (.nd (3442,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) .e .e))) (.nd (3469,false,[(0,2,0,3),(0,2,0,3),(0,0,0,2)],0x120013000000000012221323,0x2020303000000000c000c00) (.nd (3450,false,[(0,4,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b2b0b000000002a0c2b0c,0xb3a0b1b000000000c000c00) (.nd (3448,false,[(0,0,0,1),(0,0,0,1)],0x101010100000000010101001a0b010b,0x10101010a010a01010101000b010000) .e .e) (.nd (3451,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a000000000000001a0c2a0c,0xb0a0b0a000000000c000000) .e .e)) (.nd (3496,false,[(0,0,0,1),(0,0,0,1)],0x101010100000000010101011a1a0101,0x10101010a010a01010101010b010b01) (.nd (3471,false,[(0,2,0,5),(0,0,0,2)],0x220022000000000022322232,0x2020202000000000b000000) .e .e) .e))) (.nd (3524,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101010101010101010000010000) (.nd (3515,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a000000000000001a1a2a1a,0xb0a0b0a000000000c000000) (.nd (3512,false,[(0,0,0,1),(0,0,0,0)],0x1010101000000000101010022220101,0x101010112011201010100000b010000) (.nd (3499,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a000000000000001a1a2a1a,0xb0a0b0a000000000c000c00) .e .e) (.nd (3514,false,[(4,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a1a0101000000001a1a0101,0xb0a0b01000000000c000000) .e .e)) (.nd (3522,false,[(0,0,0,0)],0x10101010101010101010100010a010a,0x1010101010101010101000001010000) (.nd (3520,false,[(0,0,0,0)],0x10101010000000001010100010a010a,0x1010101010101010101000000010000) .e .e) .e)) (.nd (3531,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) (.nd (3526,false,[(0,0,0,0)],0x10101010000000001010100010a010a,0x1010101010101010101000000010000) (.nd (3525,false,[(0,6,1,9),(0,0,1,1),(0,0,1,0)],0x3a3a3a3a000000003a0b3a0b3a0c3a0c,0x1a0a1a1a1a0a1a1a1a0b1b001a0c1b00) .e .e) (.nd (3529,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) .e .e)) (.nd (3534,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) (.nd (3533,false,[(0,2,0,3),(0,2,0,3),(0,0,0,2)],0x1200130000000000120c130c,0x2020303000000000c000c00) .e .e) .e))))
-def cps23 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (3590,false,[(0,0,0,0)],0x101010100000000010101010a010a01,0x1010100010101000101000000010000) (.nd (3562,false,[(0,4,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b2b0b000000002a0c2b0c,0xb3a0b1b000000000c000c00) (.nd (3543,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000000) (.nd (3539,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000000) (.nd (3537,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000000) (.nd (3536,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010100000001000000) .e .e) (.nd (3538,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000000) .e .e)) (.nd (3541,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000100) (.nd (3540,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010100000001000000) .e .e) (.nd (3542,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000000) .e .e))) (.nd (3552,false,[(0,0,0,0)],0x10101010000000001010101010a010a,0x1010101010101010101010100010000) (.nd (3547,false,[(0,0,0,0)],0x100000000000000010a010a,0x10101010000000000000000) (.nd (3545,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) .e .e) (.nd (3550,false,[(0,0,0,0)],0x100000000000000010a010a,0x10101010000000000000000) .e .e)) (.nd (3560,false,[(0,0,0,1),(0,0,0,1)],0x101010100000000010101011a0b010b,0x10101010a010a01010101010b010b01) (.nd (3554,false,[(0,0,0,0)],0x10101010101010100000000010a010a,0x1010101010101010101010101000000) .e .e) .e))) (.nd (3578,false,[(0,4,0,1),(0,0,0,1),(0,0,0,1)],0x2a0b2b0b000000002a0c2b0c,0xb3a0b1b000000000c000000) (.nd (3570,false,[(0,0,0,0)],0x101010100000000010a010a,0x10101010000000001000000) (.nd (3568,false,[(0,0,0,0)],0x10101010000000000000000010a010a,0x1010101010101010100000000000000) (.nd (3563,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a000000000000001a0c2a0c,0xb0a0b0a000000000c000c00) .e .e) (.nd (3569,false,[(0,0,0,0)],0x100010000000000010a010a,0x10101010000000000000000) .e .e)) (.nd (3576,false,[(0,0,0,1),(0,0,0,1)],0x101010100000000010101001a0b010b,0x10101010a010a01010100000b010000) (.nd (3571,false,[(0,0,0,0)],0x100000000000000010a010a,0x10101010000000000000000) .e .e) .e)) (.nd (3587,false,[(4,0,3,0),(0,0,0,0)],0x121212010b120b01,0x20000000b0000) (.nd (3584,false,[(0,0,0,0)],0x10101010a010a01,0x1000000010000) (.nd (3579,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0x1a000000000000001a0c2a0c,0xb0a0b0a000000000c000000) .e .e) (.nd (3586,false,[(0,0,0,0)],0x101010001010100010101010a010a01,0x1010000010100000101000001010000) .e .e)) (.nd (3589,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb0000000c0000) (.nd (3588,false,[(0,0,0,0)],0x10101010a010a01,0x101010000010000) .e .e) .e)))) (.nd (3610,false,[(6,0,5,3),(3,0,0,1),(0,0,0,1)],0x121212000b120b00121212010c120c01,0x220200000b020000220200000c020000) (.nd (3602,false,[(0,0,0,0)],0x101010001010100010101010a010a01,0x1010000010100000101000001010000) (.nd (3596,false,[(0,0,0,0)],0x10101010a010a01,0x101010000010000) (.nd (3592,false,[(0,0,0,0)],0x10101010a010a01,0x1000000010000) (.nd (3591,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb0000000c0000) .e .e) (.nd (3595,false,[(4,0,3,0),(0,0,0,0)],0x121212010b120b01,0x20000000b0000) .e .e)) (.nd (3599,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb0000000c0000) (.nd (3597,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb0000000c0000) .e .e) (.nd (3600,false,[(0,0,0,0)],0x10101010a010a01,0x1000000010000) .e .e))) (.nd (3606,false,[(0,0,0,0)],0x101010101010101010101010a010a01,0x1010100010101000101000001010000) (.nd (3604,false,[(0,0,0,0)],0x101010100000000010101010a010a01,0x1010100000100000101010000010000) (.nd (3603,false,[(4,0,3,0),(0,0,0,0)],0x121212010b120b01,0x20000000b0000) .e .e) (.nd (3605,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb0000000c0000) .e .e)) (.nd (3608,false,[(0,0,0,0)],0x10101010a010a01,0x1000000010000) (.nd (3607,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb0000000c0000) .e .e) .e))) (.nd (3618,false,[(0,0,0,0)],0x101010101010100010101010a010a01,0x1010101010100000101010101010000) (.nd (3614,false,[(8,0,7,3),(2,0,2,1),(2,0,0,1),(0,0,0,1)],0x121212000c120000121212010d120d01,0x220222000c0b0c00220200000d0b0000) (.nd (3612,false,[(0,0,0,0)],0x10101010a010a01,0x101010000010000) (.nd (3611,false,[(4,0,3,0),(0,0,0,0)],0x121212010b120b01,0x20000000b0000) .e .e) (.nd (3613,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb0000000c0000) .e .e)) (.nd (3616,false,[(0,0,0,0)],0x10101010a010a01,0x1000000010000) (.nd (3615,false,[(2,0,1,0),(0,0,1,0),(0,0,1,0)],0xb1a0b010c1a0c01,0xb0000000c0000) .e .e) .e)) (.nd (3632,false,[(0,0,0,0)],0x10101010a010a01,0x1000000010000) (.nd (3624,false,[(0,0,0,0)],0x10101010a010a01,0x1000000010000) (.nd (3619,false,[(4,0,3,0),(0,0,0,0)],0x121212010b120b01,0x20000000b0000) .e .e) (.nd (3627,false,[(4,0,3,0),(0,0,0,0)],0x121212010b120b01,0x20000000b0000) .e .e)) (.nd (3635,false,[(4,0,3,0),(0,0,0,0)],0x121212010b120b01,0x20000000b0000) (.nd (3634,false,[(0,0,0,0)],0x101010101010101010101010a010a01,0x1010101010101010101000001010000) .e .e) .e))))
-def cpm24 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (3535,false,[(0,2,0,5),(0,0,0,2)],0x2200220000000000220b220b,0x2020202000000000b000000) cps22 cps23
-def cps25 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (3740,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb000000000000000c000000) (.nd (3726,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000000000000000c000000) (.nd (3719,false,[(4,0,1,3),(4,0,1,3),(0,0,1,0),(0,0,0,0)],0x2323230023222301142314000d220d01,0x330300003303000033140000330d0000) (.nd (3714,false,[(0,0,0,0)],0x101010001010101010101000a010a01,0x1010000010100000101000001010000) (.nd (3643,false,[(4,0,3,0),(0,0,0,0)],0x121212010b120b01,0x20000000b0000) (.nd (3642,false,[(4,0,3,1),(4,0,3,1),(3,0,0,1),(0,0,0,1)],0x131313000c130c00131213010d120d01,0x130300000c030000130300000d030000) .e .e) (.nd (3712,false,[(0,0,0,0)],0x101010001010101010101000a010a01,0x1010000010100000101000001010000) .e .e)) (.nd (3716,false,[(0,0,0,0)],0x101010101010101010101010a010a01,0x1010100010100000101010001010000) (.nd (3715,false,[(8,0,5,7),(0,0,0,2)],0x2222220022222201222222000b220b01,0x520200005202000052020000520b0000) .e .e) (.nd (3718,false,[(0,0,0,0)],0x101010101010101010101000a010a01,0x1010100010101000101000001010000) .e .e))) (.nd (3723,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000000000000000c000000) (.nd (3721,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000000000000000c000000) (.nd (3720,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000000000000000c000000) .e .e) (.nd (3722,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000000000000000c000000) .e .e)) (.nd (3725,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000000000000000c000000) (.nd (3724,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000000000000000c000000) .e .e) .e))) (.nd (3733,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10000000000000001000000) (.nd (3730,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10000000000000001000000) (.nd (3728,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10000000000000001000000) (.nd (3727,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000000000000000c000000) .e .e) (.nd (3729,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10000000000000001000000) .e .e)) (.nd (3732,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10000000000000001000000) (.nd (3731,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10000000000000001000000) .e .e) .e)) (.nd (3737,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb000000000000000c000000) (.nd (3735,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10000000000000001000000) (.nd (3734,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10000000000000001000000) .e .e) (.nd (3736,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb000000000000000c000000) .e .e)) (.nd (3739,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb000000000000000c000000) (.nd (3738,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb000000000000000c000000) .e .e) .e)))) (.nd (3771,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb000000000000000c000000) (.nd (3754,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000000000000000c000000) (.nd (3744,false,[(0,0,0,0)],0x101010101010101010101010a010a01,0x1010101010100000101010101010000) (.nd (3742,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb000000000000000c000000) (.nd (3741,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb000000000000000c000000) .e .e) (.nd (3743,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb000000000000000c000000) .e .e)) (.nd (3752,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000000000000000c000000) (.nd (3746,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010100000101010101000000) .e .e) (.nd (3753,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000000000000000c000000) .e .e))) (.nd (3768,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb000000000000000c000000) (.nd (3760,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010101010100000001000000) (.nd (3755,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb000000000000000c000000) .e .e) (.nd (3762,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10101010000000001000000) .e .e)) (.nd (3770,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb000000000000000c000000) (.nd (3769,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb000000000000000c000000) .e .e) .e))) (.nd (3848,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010000) (.nd (3845,false,[(0,4,1,0),(0,4,1,0),(0,0,1,0)],0xb1a0b1b0c1a0c1b,0xa0b0b0b000c000c) (.nd (3842,false,[(0,0,0,0)],0x101010101010100010101010a010a01,0x1010101010100000101010101010000) (.nd (3840,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010000) .e .e) (.nd (3844,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010000) .e .e)) (.nd (3847,false,[(0,4,1,0),(0,0,1,0),(0,0,1,0)],0xb3a0b1b0c3a0c1b,0x2a0b2b0b000c0000) (.nd (3846,false,[(0,0,0,0)],0x101010100000000010101010a010a01,0x1010101010101000101010100010000) .e .e) .e)) (.nd (3853,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],0x1a001b0c1a0c1b,0xa0b0b0b000c000c) (.nd (3851,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) (.nd (3849,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) .e .e) (.nd (3852,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) .e .e)) (.nd (3856,false,[(0,0,0,0)],0x101010100000000010101010a010a01,0x1010101000100000101010100010000) (.nd (3855,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],0x2a001b0c2a0c1b,0x1a0b1b0b000c0000) .e .e) .e))))
-def cps26 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (3981,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) (.nd (3888,false,[(0,0,0,0)],0x101010100000000010101010a010a01,0x1010101000100000101010100010000) (.nd (3868,false,[(0,0,0,0)],0x100000a010a01,0x101010100000000) (.nd (3863,false,[(0,0,1,0),(0,0,0,0)],0x101010101010100000000000b220b22,0x10101010101000001120112010b0000) (.nd (3861,false,[(0,0,1,0),(0,0,1,0)],0x101010101010101000000000b1a0b1a,0x101010101010101010a010a010b010b) (.nd (3860,false,[(0,0,0,0)],0x101010100000000000000000a010a01,0x1010101000100000101010100000000) .e .e) (.nd (3862,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010101000101010101000000) .e .e)) (.nd (3865,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) (.nd (3864,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010000) .e .e) (.nd (3867,false,[(0,0,0,0)],0x100000a010a01,0x101010100000000) .e .e))) (.nd (3875,false,[(0,0,0,0)],0x100000a010a01,0x101010100000000) (.nd (3873,false,[(0,0,0,0)],0x100010a010a01,0x101010100000000) (.nd (3872,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010000) .e .e) (.nd (3874,false,[(0,0,0,0)],0x101010101010100000000000a010a01,0x1010101010100000101010101000000) .e .e)) (.nd (3883,false,[(2,0,5,0),(0,0,2,0)],0x2200000b220b32,0x2020202000b000b) (.nd (3880,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010001) .e .e) .e))) (.nd (3972,false,[(0,0,0,0)],0x101010100000000010101010a010a01,0x1010101010101010101010000010000) (.nd (3899,false,[(2,0,3,0),(0,0,2,0)],0x1200000b120b22,0x2020202000b0000) (.nd (3896,false,[(0,0,0,0)],0x10101010a010a01,0x101010100010000) (.nd (3890,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010101010101010101000000) .e .e) (.nd (3898,false,[(4,0,3,1),(3,0,0,1),(0,0,0,1)],0x121212010b120b00000000000c120c01,0x120212010b020000120212010c020000) .e .e)) (.nd (3970,false,[(0,0,0,0)],0x101010101010101010101000a010a01,0x1010101010101010101000001010000) (.nd (3968,false,[(0,0,0,0)],0x101010100000000010101000a010a01,0x1010101010101010101000000010000) .e .e) .e)) (.nd (3978,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb1a0b01000000000c000000) (.nd (3975,true,[(10,0,1,3),(0,0,1,0),(0,0,0,0)],0x5252522200000000135213000c520c22,0x620282026202820262130000620c0000) (.nd (3974,false,[(0,0,0,0)],0x101010100000000010101000a010a01,0x1010101010101010101000000010000) .e .e) (.nd (3977,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000000) .e .e)) (.nd (3980,false,[(1,9,0,6),(0,0,0,1),(0,0,0,0)],0x2232220113321301123212010c320c01,0x202020113021301020201000c020000) (.nd (3979,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000000) .e .e) .e)))) (.nd (3998,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb000000000000000c0a0c01,0xb0a0b01000000000c000000) (.nd (3990,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10101010000000001000000) (.nd (3986,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10101010000000001000000) (.nd (3983,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000000) (.nd (3982,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb000b00000000000c1a0c01,0xb1a0b01000000000c000000) .e .e) (.nd (3984,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010101010100000001000000) .e .e)) (.nd (3989,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10101010000000001000100) (.nd (3988,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010101010100000001000000) .e .e) .e)) (.nd (3995,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000000) (.nd (3993,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000000) (.nd (3991,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10101010000000001000000) .e .e) (.nd (3994,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb0a0b01000000000c000000) .e .e)) (.nd (3997,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000b00) (.nd (3996,false,[(6,0,5,3),(2,0,0,1),(0,0,0,1)],0x2a0a00000b0a00002a0a00000c0a0c01,0x1a1a1a010b1a0b011a1a1a000c1a0000) .e .e) .e))) (.nd (4011,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000b00) (.nd (4008,false,[(0,0,0,1),(0,0,0,1)],0x101010100000000010101010b1a0b01,0x10101010a010a01010101010b010b01) (.nd (4000,false,[(0,0,0,0)],0x101010100000000010101010a010a01,0x1010101010101010101010100010000) (.nd (3999,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000000) .e .e) (.nd (4002,false,[(0,0,0,0)],0x101010101010101000000000a010a01,0x1010101010101010101010101000000) .e .e)) (.nd (4010,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],0xb1a0b01000000000c1a0c01,0xb1a0b01000000000c000c00) (.nd (4009,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000b00) .e .e) .e)) (.nd (4025,false,[(0,0,0,1),(0,0,0,1)],0xa000a00000000000b1a0b1a,0xa0a0a0a000000000b000000) (.nd (4018,false,[(0,0,0,0)],0x1010101000000000a010a01,0x10101010000000001000000) (.nd (4016,false,[(0,0,0,0)],0x101010100000000000000000a010a01,0x1010101010101010100000000000000) .e .e) (.nd (4024,false,[(0,0,0,1),(0,0,0,1)],0x101010100000000010101000b1a0b01,0x10101010a010a01010100000b010000) .e .e)) (.nd (4027,false,[(0,0,0,1),(0,0,0,1)],0xa000000000000000b1a0b1a,0xa0a0a0a000000000b000000) (.nd (4026,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],0xb0a0b01000000000c0a0c01,0xb0a0b01000000000c000000) .e .e) .e))))
-def cpm27 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (3858,false,[(0,0,0,0)],0x101010101010100000000000a010a01,0x1010101010100000101010101000000) cps25 cps26
-def cpm28 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (3640,false,[(0,0,0,0)],0x10101010a010a01,0x1000000010000) cpm24 cpm27
-def cpm29 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (3351,false,[(0,0,1,0),(0,0,1,0)],0x10101010101010100000000011a011a,0x101010101010101010a010a010b0000) cpm21 cpm28
-def cpm30 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × ℕ × ℕ) := .nd (2505,false,[(0,0,1,0),(0,0,1,0)],0xa000a1a0b1a0b,0xa0a0a0a000b0000) cpm14 cpm29
-abbrev bstPot32 := cpm30
-theorem ok_cps0 : cps0.all checkPot32 = true := by decide
-theorem ok_cps1 : cps1.all checkPot32 = true := by decide
-theorem ok_cpm2 : cpm2.all checkPot32 = true := by simp only [cpm2, BST.all, ok_cps0, ok_cps1, Bool.and_true]; decide
-theorem ok_cps3 : cps3.all checkPot32 = true := by decide
-theorem ok_cps4 : cps4.all checkPot32 = true := by decide
-theorem ok_cpm5 : cpm5.all checkPot32 = true := by simp only [cpm5, BST.all, ok_cps3, ok_cps4, Bool.and_true]; decide
-theorem ok_cpm6 : cpm6.all checkPot32 = true := by simp only [cpm6, BST.all, ok_cpm2, ok_cpm5, Bool.and_true]; decide
-theorem ok_cps7 : cps7.all checkPot32 = true := by decide
-theorem ok_cps8 : cps8.all checkPot32 = true := by decide
-theorem ok_cpm9 : cpm9.all checkPot32 = true := by simp only [cpm9, BST.all, ok_cps7, ok_cps8, Bool.and_true]; decide
-theorem ok_cps10 : cps10.all checkPot32 = true := by decide
-theorem ok_cps11 : cps11.all checkPot32 = true := by decide
-theorem ok_cpm12 : cpm12.all checkPot32 = true := by simp only [cpm12, BST.all, ok_cps10, ok_cps11, Bool.and_true]; decide
-theorem ok_cpm13 : cpm13.all checkPot32 = true := by simp only [cpm13, BST.all, ok_cpm9, ok_cpm12, Bool.and_true]; decide
-theorem ok_cpm14 : cpm14.all checkPot32 = true := by simp only [cpm14, BST.all, ok_cpm6, ok_cpm13, Bool.and_true]; decide
-theorem ok_cps15 : cps15.all checkPot32 = true := by decide
-theorem ok_cps16 : cps16.all checkPot32 = true := by decide
-theorem ok_cpm17 : cpm17.all checkPot32 = true := by simp only [cpm17, BST.all, ok_cps15, ok_cps16, Bool.and_true]; decide
-theorem ok_cps18 : cps18.all checkPot32 = true := by decide
-theorem ok_cps19 : cps19.all checkPot32 = true := by decide
-theorem ok_cpm20 : cpm20.all checkPot32 = true := by simp only [cpm20, BST.all, ok_cps18, ok_cps19, Bool.and_true]; decide
-theorem ok_cpm21 : cpm21.all checkPot32 = true := by simp only [cpm21, BST.all, ok_cpm17, ok_cpm20, Bool.and_true]; decide
-theorem ok_cps22 : cps22.all checkPot32 = true := by decide
-theorem ok_cps23 : cps23.all checkPot32 = true := by decide
-theorem ok_cpm24 : cpm24.all checkPot32 = true := by simp only [cpm24, BST.all, ok_cps22, ok_cps23, Bool.and_true]; decide
-theorem ok_cps25 : cps25.all checkPot32 = true := by decide
-theorem ok_cps26 : cps26.all checkPot32 = true := by decide
-theorem ok_cpm27 : cpm27.all checkPot32 = true := by simp only [cpm27, BST.all, ok_cps25, ok_cps26, Bool.and_true]; decide
-theorem ok_cpm28 : cpm28.all checkPot32 = true := by simp only [cpm28, BST.all, ok_cpm24, ok_cpm27, Bool.and_true]; decide
-theorem ok_cpm29 : cpm29.all checkPot32 = true := by simp only [cpm29, BST.all, ok_cpm21, ok_cpm28, Bool.and_true]; decide
-theorem ok_cpm30 : cpm30.all checkPot32 = true := by simp only [cpm30, BST.all, ok_cpm14, ok_cpm29, Bool.and_true]; decide
-theorem ok_bstPot32 : bstPot32.all checkPot32 = true := ok_cpm30
-def cqs0 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (399,true,[(0,6,3,0),(0,6,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0x7a7b6b1c5c4c3c1c7a7b6b1d5c4c3c1d) (.v 0x7a7b6b1c5c4c3c1c)) .z) (.b (.b (.v 0xd0000000d0000000000000000000000) (.v 0xc0000000c0000000d0000000d000000)) (.b .z (.v 0x73147314731444147315731573154415)))) .z) (.nd (334,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101010101010101010a010a010a010a) (.v 0x10101000101010101010101010101)) (.b (.v 0x100000001000001010100010101) (.v 0x100000001000000010000000100))) (.b (.b (.v 0x1000000010000010000000100) (.v 0x1000000010000000100000001)) (.b (.v 0x1000000010000000100000001) (.v 0x10001000100010001000100010001)))) (.b (.b (.b (.v 0x1010101010101010101010101010101) .z) .z) .z)) (.nd (297,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101010101010101011a0101011a0101) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x1010101010101011201120112011201)) .z)) .z) (.nd (287,false,[(0,2,1,0),(0,0,1,0),(0,0,1,0)],.b (.b (.b (.b (.v 0x4a012b1b3b012b1b4a012b1c3b012b1c) (.v 0x4a012b1b3b012b1b)) .z) (.b (.b (.v 0xc0000000c00000000000000000000) (.v 0x10b010b010b010b010c010c010c010c)) .z)) .z) (.nd (285,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],.b (.b (.b (.b (.v 0x1a011b1b1b011b1b1a011b1c1b011b1c) (.v 0x1a011b1b1b011b1b)) .z) (.b (.b (.v 0xc0000000c0000000000000000) (.v 0x10b010b010b010b010c010c010c010c)) .z)) .z) .e .e) .e) (.nd (313,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101010101010101011a0101011a0101) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x1010101010101011201120112011201)) .z)) .z) .e .e)) (.nd (348,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101010101010101010a010a010a010a) (.v 0x101010101010101)) .z) (.b (.b (.v 0x1000000010000000000000000) (.v 0x1010101010101010001000100010001)) .z)) .z) (.nd (346,false,[(0,3,2,0),(0,0,2,0),(0,0,2,0)],.b (.b (.b (.b (.v 0x5a142b1443142b145a0c2c0c430c2c0c) (.v 0x5a132b1343132b13)) (.b (.v 0x140014001400140000000000000000) (.v 0x13001300130013))) (.b (.b (.v 0xc1c00000c1c0000000000000000) (.v 0xb1b00000b1b0000041b0000041b)) .z)) .z) .e .e) (.nd (350,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101010101010101010a010a010a010a) (.v 0x1000100010001000101010101010101)) (.b (.v 0x1000000010000000101010101010101) (.v 0x1000000010000000100000001000000))) (.b (.b (.v 0x1000000010100000001000000) (.v 0x1000000010000000100000001)) (.b (.v 0x1000000010000000100000001) (.v 0x10001000100010001000100010001)))) (.b (.b (.b (.v 0x1010101010101010101010101010101) .z) .z) .z)) .e .e))) (.nd (427,false,[(4,3,2,0),(0,3,2,0),(0,0,2,0)],.b (.b (.b (.b (.v 0x1a1b1a1a011b01011a1c1a1a011c0101) (.v 0x1a1b1a1a011b0101)) .z) (.b (.b (.v 0xc0c00000c0c0000000000000000) (.v 0xb2b00000b2b0000041400000414)) (.b .z (.v 0x13321332133213011432143214321401)))) .z) (.nd (415,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010101010101010101011a0101011a) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) (.v 0x1000000010000000100000001000000)) (.b .z (.v 0x1010101010101010112011201120112)))) .z) (.nd (413,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010101010101010101011a0101011a) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a000000000000000000) (.v 0x100000001000000010000000100)) (.b .z (.v 0x1010101010101010112011201120112)))) .z) .e .e) (.nd (425,true,[(3,13,0,0),(3,13,0,0),(0,3,0,0)],.b (.b (.b (.b (.v 0x263036301140101021c0363011c0101) (.v 0x263036301140101)) .z) (.b (.b (.v 0xc0c00000c0c0000000000000000) (.v 0x5383000001010000048300000401)) (.b .z (.v 0x7373737373730c011473147314731401)))) .z) .e .e)) (.nd (443,false,[(4,3,2,0),(2,0,2,0),(0,0,2,0)],.b (.b (.b (.b (.v 0x220b2222010b0101221c2222011c0101) (.v 0x220b2222010b0101)) .z) (.b (.b (.v 0xc0c00000c0000000000000000000000) (.v 0xb0300000b0000000414000004000000)) (.b .z (.v 0x133a133a133a1301143a143a143a1401)))) .z) (.nd (441,true,[(10,8,7,0),(10,0,7,0),(0,0,0,0)],.b (.b (.b (.b (.v 0x8203430301030101821c4303011c0101) (.v 0x8203430301030101)) .z) (.b (.b (.v 0xc0c00000c0000000000000000000000) (.v 0x43230000430000001423000014000000)) (.b .z (.v 0x4b4b4b4b4b4b4b01144b144b144b1401)))) .z) .e .e) (.nd (458,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101010101010101010a010a010a010a) (.v 0x1010101010101010101010101010101)) (.b (.v 0x1000100010001000101010101010101) (.v 0x1000100010001000100010001000100))) (.b (.b (.v 0x10000000100000100010001000100) (.v 0x10000000100000001000000010000)) (.b (.v 0x10000000100000001000000010000) (.v 0x10000000100000001000000010000)))) (.b (.b (.b (.v 0x10000000100000001000000010000) .z) .z) .z)) .e .e)))
-def cqs1 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (809,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa1a0a010a1a0a01) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x1201120112011201)) .z)) .z) (.nd (506,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101010101010101010a010a010a010a) (.v 0x1010101010101010101010101010101)) (.b (.v 0x1000100010001000101010101010101) (.v 0x1000100010001000100010001000100))) (.b (.b (.v 0x10000000100000100010001000100) (.v 0x10000000100000001000000010000)) (.b (.v 0x10000000100000001000000010000) (.v 0x10000000100000001000000010000)))) (.b (.b (.b (.v 0x10000000100000001000000010000) .z) .z) .z)) (.nd (478,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101010101010101010a010a010a010a) (.v 0x101010101010101)) .z) (.b (.b (.v 0x10000000100000000000000000000) (.v 0x10000000100000001000000010000)) (.b .z (.v 0x1000100010001000100010001000100)))) .z) (.nd (474,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101010101010101010a010a010a010a) (.v 0x1010101010101010101010101010101)) (.b (.v 0x1000100010001000101010101010101) (.v 0x1000100010001000100010001000100))) (.b (.b (.v 0x10000000100000100010001000100) (.v 0x10000000100000001000000010000)) (.b (.v 0x10000000100000001000000010000) (.v 0x10000000100000001000000010000)))) (.b (.b (.b (.v 0x10000000100000001000000010000) .z) .z) .z)) (.nd (462,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101010101010101010a010a010a010a) (.v 0x101010101010101)) .z) (.b (.b (.v 0x10000000100000000000000000000) (.v 0x10000000100000001000000010000)) (.b .z (.v 0x1000100010001000100010001000100)))) .z) .e .e) .e) (.nd (490,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101010101010101010a010a010a010a) (.v 0x1010101010101010101010101010101)) (.b (.v 0x1000100010001000101010101010101) (.v 0x1000100010001000100010001000100))) (.b (.b (.v 0x10000000100000100010001000100) (.v 0x10000000100000001000000010000)) (.b (.v 0x10000000100000001000000010000) (.v 0x10000000100000001000000010000)))) (.b (.b (.b (.v 0x10000000100000001000000010000) .z) .z) .z)) .e .e)) (.nd (797,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x112011201120112)) .z)) .z) (.nd (791,true,[(8,0,2,4),(0,0,2,4),(0,0,2,4),(0,0,1,2),(0,0,1,2)],.b (.b (.b (.b (.v 0x1e1d00001e1d0e7a0e1e0e7c0e1e) (.v 0x253c0000253c00001d1d00001d1d)) (.b (.v 0x6000625060000250000343c0000343c) (.v 0x500052505000025157a153c157c153c))) (.b (.b (.v 0x1e0e0000000e00001c7a1c3c1c7c1b3c) (.v 0x2d0d000d000d000d2d0ea20e2d0e640e)) (.b (.v 0x4424a224432464244415001500150015) (.v 0x44250000002500001d16000000160000)))) (.b (.b (.b (.v 0x442c0000002c00001d15000000150000) .z) .z) .z)) .e .e) (.nd (799,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x112011201120112)) .z)) .z) .e .e))) (.nd (920,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101000000000a1a0a010a1a0a01) (.v 0x1010101010101010000010100000000)) (.b (.v 0x1000000010101010101010101) (.v 0x1000000010100010101000001))) (.b (.b (.v 0x100010101000001) .z) (.b .z (.v 0x10001000100001201120112011201)))) (.b (.b (.b (.v 0x1010101010101010001000100010001) .z) .z) .z)) (.nd (826,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101000001010a2a0a010a2a0a01) (.v 0x101000001010000010100000101)) (.b (.v 0x12001201120012010000010100000101) (.v 0x1000000010101010101010101))) (.b (.b (.v 0x1a0000001a00000101010101010101) (.v 0x10001000100012201220122012201)) (.b (.v 0x1010101010101010001000100010001) (.v 0x10000000100000000000000000000)))) (.b (.b (.b (.v 0x10000000100000000000000000000) .z) .z) .z)) (.nd (825,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa1a0a010a1a0a01) .z) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x1201120112011201)) .z)) .z) .e .e) (.nd (899,false,[(6,0,3,1),(0,0,3,1),(0,0,3,1),(0,0,3,1)],.b (.b (.b (.b (.v 0xd000d1c000000000d4a0d1d0d4b0d1d) (.v 0xc4a0c1b0c4b0c1b0c000c1c00000000)) (.b (.v 0xd000d1c0d00001c0b4a0b1b0b4b0b1b) (.v 0xc000c1c0c00001c0c000c1b0c00001b))) (.b (.b (.v 0xb000b1b0b00001b) .z) (.b .z (.v 0xc000c000c00002c0d6a0d2c0d3b0d)))) (.b (.b (.b (.v 0x2b0b6a0b2b0b3b0b000c000c000c000c) .z) .z) .z)) .e .e)) (.nd (952,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1000101010000000a1a0a010a1a0a01) (.v 0x1010101010101010100010101000000)) (.b (.v 0x1000000010101010101010101) (.v 0x1000000010000000100000001))) (.b (.b (.v 0xa0100000a0000000000000100000001) (.v 0x1010000000000000101000000000000)) (.b (.v 0x1010000010000000101000001000000) (.v 0x1010001010100001201120112011201)))) (.b (.b (.b (.v 0x1010101010101010001000100010001) .z) .z) .z)) (.nd (931,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) (.v 0x10000000100000000000000000000)) (.b (.v 0x10000000100000001000000010000) (.v 0x10000000100000001000000010000))) (.b (.b (.v 0x1000000010000) .z) (.b (.v 0x1010101010101010101010101010101) (.v 0x112011201120112)))) (.b (.b (.b (.v 0x1000100010001000100010001000100) .z) .z) .z)) .e .e) (.nd (1287,false,[(4,0,1,0),(0,0,1,0),(0,0,1,0)],.b (.b (.b (.b (.v 0x100010001000000013a011c013b011c) (.v 0x100010001000000013a011b013b011b)) (.b (.v 0x1010101010101010101010101010101) (.v 0x1010101010101010101010101010101))) (.b (.b (.v 0x10c0000000c00000101010101010101) (.v 0x10b4a0b010b2b0b010c4a0c010c2b0c)) (.b (.v 0x1010101010101010101010101010101) (.v 0x1010000000100000101000000010000)))) (.b (.b (.b (.v 0x1010000000100000101000000010000) .z) .z) .z)) .e .e)))
-def cqm2 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (460,false,[(0,4,3,0),(0,4,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0x3214331433143314320c340c330c340c) (.v 0x3233333333333333)) .z) (.b (.b (.v 0x240000002400000000000000000000) (.v 0x3230300032303000423040004230400)) .z)) .z) cqs0 cqs1
-def cqs3 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (1371,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x10000000100)))) (.b (.b (.b (.v 0x10000000100) .z) .z) .z)) (.nd (1347,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x12001200120012010a2a0a010a2a0a) (.v 0x10001000100010000000000000000)) (.b (.v 0x1220122012201220000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0x1a0a00001a0a0000000000000000) .z) (.b .z (.v 0x10100000101)))) (.b (.b (.b (.v 0x10100000101) .z) .z) .z)) (.nd (1337,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x11a0101011a0101) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x1201120112011201)) (.b (.v 0x101010101010101) (.v 0x1000000010000)))) (.b (.b (.b (.v 0x1000000010000) .z) .z) .z)) (.nd (1323,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x11a012a011a012a) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x1222122212221222)) (.b (.v 0x101010101010101) (.v 0x100000001)))) (.b (.b (.b (.v 0x100000001) .z) .z) .z)) (.nd (1321,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x11a0101011a0101) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x1201120112011201)) (.b (.v 0x101010101010101) (.v 0x100000001)))) (.b (.b (.b (.v 0x100000001) .z) .z) .z)) .e .e) .e) (.nd (1339,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x11a012a011a012a) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x1222122212221222)) (.b (.v 0x101010101010101) (.v 0x1000000010000)))) (.b (.b (.b (.v 0x1000000010000) .z) .z) .z)) .e .e)) (.nd (1369,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x10000000100)))) (.b (.b (.b (.v 0x10000000100) .z) .z) .z)) (.nd (1368,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x10000000100)))) (.b (.b (.b (.v 0x10000000100) .z) .z) .z)) .e .e) (.nd (1370,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x10000000100)))) (.b (.b (.b (.v 0x10000000100) .z) .z) .z)) .e .e))) (.nd (1375,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x10000000100)))) (.b (.b (.b (.v 0x10000000100) .z) .z) .z)) (.nd (1373,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x10000000100)))) (.b (.b (.b (.v 0x10000000100) .z) .z) .z)) (.nd (1372,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x10000000100)))) (.b (.b (.b (.v 0x10000000100) .z) .z) .z)) .e .e) (.nd (1374,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x10000000100)))) (.b (.b (.b (.v 0x10000000100) .z) .z) .z)) .e .e)) (.nd (1421,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101011a0101011a) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x112011201120112)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) (.nd (1379,false,[(0,4,0,3),(0,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0x6a0c2c0c4b0c2c0c) .z) (.b (.v 0x6a0c2b0c4b0c2b0c0000000000000000) (.v 0x6a0b2b0b4b0b2b0b0000000000000000))) (.b (.b (.v 0x1c0000001c000000000000000000) (.v 0x14001400140014)) (.b (.v 0x13001300130013) (.v 0x1b0000001b00)))) (.b (.b (.b (.v 0x1b0000001b00) .z) .z) .z)) .e .e) (.nd (1423,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101011a0101011a) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) .e .e)))
-def cqs4 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (1480,false,[(0,4,0,3),(0,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0x620c240c430c240c) .z) (.b (.v 0x62042304430423040000000000000000) (.v 0x62032303430323030000000000000000))) (.b (.b (.v 0xc0000000c0000000000000000000000) .z) (.b .z (.v 0x1400000014000000)))) (.b (.b (.b (.v 0x1300000013000000) .z) .z) .z)) (.nd (1473,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100010001000100010a010a010a010a) (.v 0x1000100010001000100010001000100)) (.b (.v 0x1010101010101010100010001000100) (.v 0x1010101010101010101010101010101))) (.b (.b (.v 0x1000000010000000101010101010101) (.v 0x1000000010000000100000001000000)) (.b (.v 0x1000000010000000100000001000000) (.v 0x1000000010000000100000001000000)))) (.b (.b (.b (.v 0x1000000010000000100000001000000) .z) .z) .z)) (.nd (1451,false,[(3,2,0,1),(0,2,0,1),(0,0,0,1)],.b (.b (.b (.b (.v 0x1a1c1a1a011c0101) .z) (.b (.v 0x1a1b1a1a011b01010000000000000000) (.v 0x1a1b1a1a011b01010000000000000000))) (.b (.b (.v 0xc0000000c000000000000000000) .z) (.b .z (.v 0xc220c220c220c01)))) (.b (.b (.b (.v 0xb220b220b220b01) .z) .z) .z)) (.nd (1439,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101011a0101011a) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) .e .e) (.nd (1467,false,[(3,2,0,1),(2,0,0,1),(0,0,0,1)],.b (.b (.b (.b (.v 0x1a1c1a1a011c0101) .z) (.b (.v 0x1a0b1a1a010b01010000000000000000) (.v 0x1a0b1a1a010b01010000000000000000))) (.b (.b (.v 0xc0000000c0000000000000000000000) .z) (.b .z (.v 0xc220c220c220c01)))) (.b (.b (.b (.v 0xb220b220b220b01) .z) .z) .z)) .e .e)) (.nd (1477,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100010001000100010a010a010a010a) (.v 0x1000100010001000100010001000100)) (.b (.v 0x1010101010101010100010001000100) (.v 0x1010101010101010101010101010101))) (.b (.b (.v 0x1000000010000000101010101010101) (.v 0x1000000010000000100000001000000)) (.b (.v 0x1000000010000000100000001000000) (.v 0x1000000010000000100000001000000)))) (.b (.b (.b (.v 0x1000000010000000100000001000000) .z) .z) .z)) (.nd (1475,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100010001000100010a010a010a010a) (.v 0x1000100010001000100010001000100)) (.b (.v 0x1010101010101010100010001000100) (.v 0x1010101010101010101010101010101))) (.b (.b (.v 0x1000000010000000101010101010101) (.v 0x1000000010000000100000001000000)) (.b (.v 0x1000000010000000100000001000000) (.v 0x1000000010000000100000001000000)))) (.b (.b (.b (.v 0x1000000010000000100000001000000) .z) .z) .z)) .e .e) (.nd (1479,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100010001000100010a010a010a010a) (.v 0x1000100010001000100010001000100)) (.b (.v 0x1010101010101010100010001000100) (.v 0x1010101010101010101010101010101))) (.b (.b (.v 0x1000000010000000101010101010101) (.v 0x1000000010000000100000001000000)) (.b (.v 0x1000000010000000100000001000000) (.v 0x1000000010000000100000001000000)))) (.b (.b (.b (.v 0x1000000010000000100000001000000) .z) .z) .z)) .e .e))) (.nd (1484,false,[(0,4,0,3),(0,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0x620c240c430c240c) .z) (.b (.v 0x62042304430423040000000000000000) (.v 0x62032303430323030000000000000000))) (.b (.b (.v 0xc0000000c0000000000000000000000) .z) (.b .z (.v 0x1400000014000000)))) (.b (.b (.b (.v 0x1300000013000000) .z) .z) .z)) (.nd (1482,false,[(0,4,0,3),(0,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0x620c240c430c240c) .z) (.b (.v 0x62042304430423040000000000000000) (.v 0x62032303430323030000000000000000))) (.b (.b (.v 0xc0000000c0000000000000000000000) .z) (.b .z (.v 0x1400000014000000)))) (.b (.b (.b (.v 0x1300000013000000) .z) .z) .z)) (.nd (1481,false,[(0,4,0,3),(0,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0x620c240c430c240c) .z) (.b (.v 0x62042304430423040000000000000000) (.v 0x62032303430323030000000000000000))) (.b (.b (.v 0xc0000000c0000000000000000000000) .z) (.b .z (.v 0x1400000014000000)))) (.b (.b (.b (.v 0x1300000013000000) .z) .z) .z)) .e .e) (.nd (1483,false,[(0,4,0,3),(0,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0x620c240c430c240c) .z) (.b (.v 0x62042304430423040000000000000000) (.v 0x62032303430323030000000000000000))) (.b (.b (.v 0xc0000000c0000000000000000000000) .z) (.b .z (.v 0x1400000014000000)))) (.b (.b (.b (.v 0x1300000013000000) .z) .z) .z)) .e .e)) (.nd (1486,false,[(0,4,0,3),(0,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0x620c240c430c240c) .z) (.b (.v 0x62042304430423040000000000000000) (.v 0x62032303430323030000000000000000))) (.b (.b (.v 0xc0000000c0000000000000000000000) .z) (.b .z (.v 0x1400000014000000)))) (.b (.b (.b (.v 0x1300000013000000) .z) .z) .z)) (.nd (1485,false,[(0,4,0,3),(0,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0x620c240c430c240c) .z) (.b (.v 0x62042304430423040000000000000000) (.v 0x62032303430323030000000000000000))) (.b (.b (.v 0xc0000000c0000000000000000000000) .z) (.b .z (.v 0x1400000014000000)))) (.b (.b (.b (.v 0x1300000013000000) .z) .z) .z)) .e .e) (.nd (1487,false,[(0,4,0,3),(0,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0x620c240c430c240c) .z) (.b (.v 0x62042304430423040000000000000000) (.v 0x62032303430323030000000000000000))) (.b (.b (.v 0xc0000000c0000000000000000000000) .z) (.b .z (.v 0x1400000014000000)))) (.b (.b (.b (.v 0x1300000013000000) .z) .z) .z)) .e .e)))
-def cqm5 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (1437,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x101011a0101011a) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x112011201120112)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) cqs3 cqs4
-def cqm6 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (1295,true,[(0,8,0,7),(0,0,0,7),(0,0,0,2)],.b (.b (.b (.b (.v 0xd22c631c932c531c) .z) (.b (.v 0xd2236313932353130000000000000000) (.v 0xd2236313932353130000000000000000))) (.b (.b (.v 0xc0c0000000c00000000000000000000) (.v 0x2414241424142414)) (.b (.v 0x1b0b1b0b1b0b1b0b) (.v 0x3304000000040000)))) (.b (.b (.b (.v 0x3303000000030000) .z) .z) .z)) cqm2 cqm5
-def cqs7 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (1813,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010000010000000a010a1a0a010a1a) (.v 0x1010000010000000101000001000000)) (.b (.v 0x10001000100010101000001000000) (.v 0x10001000100010101010101010101))) (.b (.b (.v 0x10a0000010a0101010101010101) (.v 0x1000100010001000112011201120112)) (.b (.v 0x1010101010101010101010101010101) (.v 0x101000001010000010100000101)))) (.b (.b (.b (.v 0x101000001010000010100000101) .z) .z) .z)) (.nd (1501,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x100000001000000)))) (.b (.b (.b (.v 0x100000001000000) .z) .z) .z)) (.nd (1499,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x100000001000000)))) (.b (.b (.b (.v 0x100000001000000) .z) .z) .z)) (.nd (1498,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x100000001000000)))) (.b (.b (.b (.v 0x100000001000000) .z) .z) .z)) (.nd (1497,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x100000001000000)))) (.b (.b (.b (.v 0x100000001000000) .z) .z) .z)) .e .e) .e) (.nd (1500,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x100000001000000)))) (.b (.b (.b (.v 0x100000001000000) .z) .z) .z)) .e .e)) (.nd (1503,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x100000001000000)))) (.b (.b (.b (.v 0x100000001000000) .z) .z) .z)) (.nd (1502,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x100000001000000)))) (.b (.b (.b (.v 0x100000001000000) .z) .z) .z)) .e .e) (.nd (1505,true,[(0,12,3,11),(0,4,3,11),(0,2,1,8),(0,0,1,0),(0,0,1,0)],.b (.b (.b (.b (.v 0x5c0e0000000ee20e5c0ea30e3d0e) (.v 0x63430000004300005c0d0000000d)) (.b (.v 0xe2246324a32463350000634300000043) (.v 0xe2236323a32363230024632400240035))) (.b (.b (.v 0x3c0e00002d0e00000023632300230023) (.v 0x3c0d1d0d2d0d1d0d3c0e1d002d0e1d00)) (.b (.v 0x33333333333333333323330033233300) (.v 0x33340000333400003334000033340000)))) (.b (.b (.b (.v 0x33330000333300003333000033330000) .z) .z) .z)) .e .e))) (.nd (1834,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010000010000000a010a010a010a01) (.v 0x1010000010000000101000001000000)) (.b (.v 0x10001000100010101000001000000) (.v 0x10001000100010101010101010101))) (.b (.b (.v 0x1000000010101010101010101) (.v 0x1000101010000000101010101010101)) (.b (.v 0x1010101010101010101010101010101) (.v 0x1000000010000000100000001)))) (.b (.b (.b (.v 0x1000000010000000100000001) .z) .z) .z)) (.nd (1823,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x112011201120112)) .z)) .z) (.nd (1821,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x112011201120112)) .z)) .z) .e .e) (.nd (1833,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa1a0a010a1a0a01) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x1201120112011201)) .z)) .z) .e .e)) (.nd (1921,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010000010000000a010a1a0a010a1a) (.v 0x1010101010101010101000001000000)) (.b (.v 0x10000000100000101010101010101) (.v 0x10000000100000101010001010100))) (.b (.b (.v 0x101010001010100) .z) (.b .z (.v 0x1000100010000000112011201120112)))) (.b (.b (.b (.v 0x1010101010101010100010001000100) .z) .z) .z)) (.nd (1849,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa1a0a010a1a0a01) .z) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x1201120112011201)) .z)) .z) .e .e) (.nd (1922,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],.b (.b (.b (.b (.v 0x1010000000000000c010c0a0c010c01) (.v 0x1010101010101010101000000000000)) (.b (.v 0xc0100000c0100000101010101010101) (.v 0xb010b0a0b010b010101000001010000))) (.b (.b (.v 0x101010101010101) .z) (.b .z (.v 0x100010001000000010b010a010b0101)))) (.b (.b (.b (.v 0x101010101010101010b010a010b0101) .z) .z) .z)) .e .e)))
-def cqs8 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (2138,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000001001a0a010a1a0a010a) (.v 0x10101000101000000010000000100)) (.b (.v 0x101000000000001010100010100) (.v 0x101000000000101010101010101))) (.b (.b (.v 0x101010101010101) (.v 0x10001000100011201120112011201)) (.b (.v 0x1010101010101010001000100010000) .z))) .z) (.nd (2107,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010101010101011a0101011a010101) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x1010101010101011201120112011201)) .z)) .z) (.nd (1960,false,[(0,0,0,1),(0,0,0,1)],.b (.b (.b (.b (.v 0x10001000100010b1b0b3a0b1b0b01) (.v 0x22012201220122010001000100010001)) (.b (.v 0x1a0000001a00000101010101010101) (.v 0x1a0000001a00000001000000010000))) (.b (.b (.v 0xb0100000b010001000000010000) (.v 0x101000001010000010100000101)) (.b (.v 0x101000001010000010100000101) (.v 0x1010101010101010b2a0b010b2a0b01)))) (.b (.b (.b (.v 0x1010101010101010a000a010a000a01) .z) .z) .z)) (.nd (1955,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) (.v 0x10000000100000000000000000000)) (.b (.v 0x10000000100000001000000010000) (.v 0x10000000100000001000000010000))) (.b (.b (.v 0x1000000010000) .z) (.b (.v 0x1010101010101010101010101010101) (.v 0x112011201120112)))) (.b (.b (.b (.v 0x1000100010001000100010001000100) .z) .z) .z)) (.nd (1932,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa1a0a010a1a0a01) (.v 0x1000000010000000000000000)) (.b (.v 0x1000000010000000100000001) (.v 0x1000000010000000100000001))) (.b (.b (.v 0x100000001) .z) (.b (.v 0x1010101010101010101010101010101) (.v 0x1201120112011201)))) (.b (.b (.b (.v 0x10001000100010001000100010001) .z) .z) .z)) .e .e) .e) (.nd (2091,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010101010101011a0101011a010101) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x1010101010101011201120112011201)) .z)) .z) .e .e)) (.nd (2122,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000001001a0a010a1a0a010a) (.v 0x101000001010000010000000100)) (.b (.v 0x101000001010000010100000101) (.v 0x101000001010101010101010101))) (.b (.b (.v 0x101010101010101) (.v 0x10001000100011201120112011201)) (.b (.v 0x1010101010101010001000100010001) .z))) .z) (.nd (2114,false,[(0,2,1,0),(0,2,1,0),(0,0,1,0)],.b (.b (.b (.b (.v 0x10c0000010c0a0c010c0b0c010c) (.v 0x101000001010a0b010b0b0b010b)) (.b (.v 0x101000001010101010101010101) (.v 0x101000001010101010101010101))) (.b (.b (.v 0x101010101010101) (.v 0xa010b0101010b010a010b0101010b01)) (.b (.v 0x1010101010101010001000100010001) .z))) .z) .e .e) (.nd (2135,false,[(0,0,1,0),(0,0,1,0)],.b (.b (.b (.b (.v 0x1a0000001a003a0b1b0b3a0b1b0b) (.v 0x1000000010000001a0000001a00)) (.b (.v 0x1000100010000000000010000000100) (.v 0x1000100010000000122012201220122))) (.b (.b (.v 0x10b0000000b00000101010101010101) (.v 0x10a000a000a000a010b2a0b010b2a0b)) (.b (.v 0x1010101010101010101010101010100) (.v 0x1010000000100000101000000000000)))) (.b (.b (.b (.v 0x1010000000100000101000000000000) .z) .z) .z)) .e .e))) (.nd (2205,true,[(8,10,0,7),(0,10,0,7),(0,10,0,7),(0,0,0,0)],.b (.b (.b (.b (.v 0x3431d8204441d01) .z) (.b (.v 0x3430382044404010000000000000000) (.v 0x3430382044404010000000000000000))) (.b (.b (.v 0xd0d00000d0d0000000000000000) (.v 0x4b154b154b154c15)) (.b (.v 0x4b4b4b4b4b4b4c4c) (.v 0x231500002415)))) (.b (.b (.b (.v 0x234300002444) .z) .z) .z)) (.nd (2189,false,[(3,4,0,2),(0,2,0,2),(0,0,0,2)],.b (.b (.b (.b (.v 0x3a3a1c3a01231c01) .z) (.b (.v 0x3a3a0b3a01230b010000000000000000) (.v 0x3a3a0b3a01230b010000000000000000))) (.b (.b (.v 0xc0c00000c0c0000000000000000) (.v 0x5214521452140114)) (.b (.v 0x5213521352130113) (.v 0x140400001404)))) (.b (.b (.b (.v 0x30b0000030b) .z) .z) .z)) (.nd (2163,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000001000000010a1a0a010a1a0a) (.v 0x1000000010000000100000001000000)) (.b (.v 0x100000001000000) (.v 0x100000001000000))) (.b (.b (.v 0x100000001000000) (.v 0x1000100010001000112011201120112)) (.b (.v 0x1000100010001000000000000000000) (.v 0x1010101010101010000000000000000)))) (.b (.b (.b (.v 0x1010101010101010000000000000000) .z) .z) .z)) .e .e) (.nd (2191,false,[(3,4,0,2),(3,0,0,2),(0,0,0,2)],.b (.b (.b (.b (.v 0x32321c3201331c01) .z) (.b (.v 0x32321b32013333010000000000000000) (.v 0x32321b32013333010000000000000000))) (.b (.b (.v 0xc0c0000000c00000000000000000000) (.v 0x4a144a144a140114)) (.b (.v 0x4a134a134a130113) (.v 0x1404000000040000)))) (.b (.b (.b (.v 0x2b0b0000000b0000) .z) .z) .z)) .e .e)) (.nd (2219,false,[(6,0,0,3),(6,0,0,3),(0,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0x1d3b4b2a1d010101) .z) (.b (.v 0x1c3b4b2a1c0101010000000000000000) (.v 0x1c3b4b2a1c0101010000000000000000))) (.b (.b (.v 0xd0000000d0000000000000000) (.v 0x1543154315431501)) (.b (.v 0x1443144314431401) (.v 0xd0000000d)))) (.b (.b (.b (.v 0xc0000000c) .z) .z) .z)) (.nd (2217,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a0101011a010101) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x1201120112011201)) (.b (.v 0x101010101010101) (.v 0x100000001)))) (.b (.b (.b (.v 0x100000001) .z) .z) .z)) .e .e) (.nd (2233,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a0101011a010101) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x1201120112011201)) (.b (.v 0x101010101010101) (.v 0x1000000010000)))) (.b (.b (.b (.v 0x1000000010000) .z) .z) .z)) .e .e)))
-def cqm9 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (1923,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010000000000000a010a1a0a010a1a) (.v 0x1010101010101010101000000000000)) (.b (.v 0x10000000100000101010101010101) (.v 0x10000000100000101000001010000))) (.b (.b (.v 0x101000001010000) .z) (.b .z (.v 0x1000100010000000112011201120112)))) (.b (.b (.b (.v 0x1010101010101010100010001000100) .z) .z) .z)) cqs7 cqs8
-def cqs10 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (2291,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000001000000010a1a0a010a1a0a) (.v 0x1000000010000000100000001000000)) (.b (.v 0x100000001000000) (.v 0x100000001000000))) (.b (.b (.v 0x100000001000000) (.v 0x1000100010001000112011201120112)) (.b (.v 0x1000100010001000000000000000000) (.v 0x1010101010101010000000000000000)))) (.b (.b (.b (.v 0x1010101010101010000000000000000) .z) .z) .z)) (.nd (2259,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000001000000010a1a0a010a1a0a) (.v 0x1010000010100000100000001000000)) (.b (.v 0x1010000000000000101000001010000) (.v 0x1010000000000000101010101010101))) (.b (.b (.v 0x101010101010101) (.v 0x1000100010001000112011201120112)) (.b (.v 0x1010101010101010100010001000000) .z))) .z) (.nd (2256,false,[(0,4,1,0),(0,0,1,0),(0,0,1,0)],.b (.b (.b (.b (.v 0x10c0000010c0000010c4a0c010c2b0c) (.v 0x101000001010000010b4a0b010b2b0b)) (.b (.v 0x1010000000000000101010101010101) (.v 0x1010000000000000101010101010101))) (.b (.b (.v 0x101010101010101) (.v 0x15a011b013b011b015a011b013b011b)) (.b (.v 0x1010101010101010100010001000000) .z))) .z) (.nd (2254,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000001001a0a010a1a0a010a) (.v 0x100000001000000010000000100)) (.b (.v 0x10000000100) (.v 0x10000000100))) (.b (.b (.v 0x10000000100) (.v 0x10001000100011201120112011201)) (.b (.v 0x10001000100010000000000000000) (.v 0x1010101010101010000000000000000)))) (.b (.b (.b (.v 0x1010101010101010000000000000000) .z) .z) .z)) (.nd (2250,false,[(4,2,1,3),(4,2,1,3),(0,0,1,3),(0,0,1,3),(0,0,1,3)],.b (.b (.b (.b (.v 0x1d0e000e1d0e000e1e0e420e1e0e3d0e) (.v 0x1c0d000d130d000d1d0d000d1d0d000d)) (.b (.v 0x1d0e000e000e00001c0c000c130c000c) (.v 0x1d0d000d000d00001c0d420d130d430d))) (.b (.b (.v 0x1c0c420c130c4303) (.v 0xd000d000d000d000e420e2d0e430e2d)) (.b (.v 0xc420c2c0c4313230d000d000d000000) .z))) .z) .e .e) .e) (.nd (2257,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000001000000010a1a0a010a1a0a) (.v 0x1010001010100010100000001000000)) (.b (.v 0x1010000000100000101000101010001) (.v 0x1010000000100000101010101010101))) (.b (.b (.v 0x101010101010101) (.v 0x1000100010001000112011201120112)) (.b (.v 0x1010101010101010100010001000000) .z))) .z) .e .e)) (.nd (2263,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000001000000010a1a0a010a1a0a) (.v 0x1000000010000000100000001000000)) (.b (.v 0x1000100010000000100000001000000) (.v 0x1000100010000000101010101010101))) (.b (.b (.v 0x10a0000000a00000101010101010101) (.v 0x1000100010001000112011201120112)) (.b (.v 0x1010101010101010101010101010100) (.v 0x1010000000100000101000000000000)))) (.b (.b (.b (.v 0x1010000000100000101000000000000) .z) .z) .z)) (.nd (2261,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000001000000010a1a0a010a1a0a) (.v 0x1000000010000000100000001000000)) (.b (.v 0x1010001010100010100000001000000) (.v 0x1010001010100010101010101010101))) (.b (.b (.v 0x10a0000010a0101010101010101) (.v 0x1000100010001000112011201120112)) (.b (.v 0x1010101010101010100010101000101) (.v 0x101000001010000010100000101)))) (.b (.b (.b (.v 0x101000001010000010100000101) .z) .z) .z)) .e .e) (.nd (2288,false,[(0,4,1,0),(0,0,1,0),(0,0,1,0)],.b (.b (.b (.b (.v 0x10c0000000c0000010c4a0c010c2b0c) (.v 0x101000000010000010b4a0b010b2b0b)) (.b (.v 0x1010000000000000101010101010101) (.v 0x1010000000000000101000000010000))) (.b (.b (.v 0x101000000010000) (.v 0x15a011b013b011b015a011b013b011b)) (.b (.v 0x1010101010101010100010001000000) (.v 0x1010101010101010000000000000000)))) (.b (.b (.b (.v 0x1010101010101010000000000000000) .z) .z) .z)) .e .e))) (.nd (2361,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a1a01011a1a0101) .z) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x1201120112011201)) .z)) .z) (.nd (2335,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1011a1a01011a1a) .z) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x112011201120112)) .z)) .z) (.nd (2333,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1011a1a01011a1a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x112011201120112)) .z)) .z) .e .e) (.nd (2345,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a1a01011a1a0101) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x1201120112011201)) .z)) .z) .e .e)) (.nd (2378,false,[(0,10,2,6),(0,10,2,6),(0,0,2,1),(0,0,2,0)],.b (.b (.b (.b (.v 0x3215000034151d0d320d1d0d340d) (.v 0x3262000033630000321400003414)) (.b (.v 0x153215001533150000326200003363) (.v 0x32323200323333020c320c030c330c))) (.b (.b (.v 0xd1d00000d1d0232323203323333) (.v 0x6a0c1c006b0c1c056a051c056b051c)) (.b (.v 0xa6a0a6a0a6b0b6b006a0a6a006b0b6b) (.v 0xa6a0000346b00000a6a0000346b)))) (.b (.b (.b (.v 0xa6a00000b6b00000a6a00000b6b) .z) .z) .z)) (.nd (2376,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10001000100011a0a010a1a0a010a) (.v 0x101010101010101)) .z) (.b (.b (.v 0x1000000010000000000000000) (.v 0x1010101010101011201120112011201)) .z)) .z) .e .e) (.nd (2385,false,[(0,3,1,3),(0,3,1,3),(0,0,1,0),(0,0,1,0)],.b (.b (.b (.b (.v 0x1c0d00001c0d1a0d1d0d010d1d0d) (.v 0x1b2500001b2500001c0c00001c0c)) (.b (.v 0x101010001010100001b2300001b23) (.v 0x10101000101011a011b0101011b01))) (.b (.b (.v 0x10d0000010d1a011b0101011b01) (.v 0xc010c000c010c220d010d230d010d)) (.b (.v 0x22230123232301230001010100010101) (.v 0x124000001240000012500000125)))) (.b (.b (.b (.v 0x123000001230000010100000101) .z) .z) .z)) .e .e)))
-def cqs11 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (2461,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1011a1a01011a1a) .z) .z) (.b (.b (.v 0xa0a00000a0a0000000000000000) (.v 0x112011201120112)) (.b .z (.v 0x112011201120112)))) .z) (.nd (2398,true,[(6,0,11,5),(3,0,8,2),(0,0,0,2),(0,0,0,2)],.b (.b (.b (.b (.v 0x62230000622300001d0da20d1d0d010d) (.v 0x62230000622300006222000062220000)) (.b (.v 0x1c0500001c0500006222000062220000) (.v 0x1c0c00001c0c0000620a0000620a0000))) (.b (.b (.v 0xd43000000006222000062220000) (.v 0x2000242020002001542154215421501)) (.b (.v 0x2000242020002001400144214001400) (.v 0x4242424242424201002c1543002c0000)))) (.b (.b (.b (.v 0x4242424242424201142c1443142c1400) .z) .z) .z)) (.nd (2394,true,[(8,0,2,4),(0,0,2,4),(0,0,2,3),(0,0,2,2)],.b (.b (.b (.b (.v 0x2c1500002c1500001d0d8a0d1d0d3c0d) (.v 0x3b2400003b2400002c1c00002c1c0000)) (.b (.v 0x1c050005000500003b2b00003b2b0000) (.v 0x1c0c000c000c00003b048a043b044b04))) (.b (.b (.v 0xd1d000000003b0b8a0b3b0b4b0b) (.v 0x14001424140014000572052405730524)) (.b (.v 0x23722333237323330400043304000400) (.v 0x1c3300001c000000152c00000000)))) (.b (.b (.b (.v 0x23330000230000000c2c00000000) .z) .z) .z)) (.nd (2392,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10001000100001a0a010a1a0a010a) (.v 0x101010101010101)) .z) (.b (.b (.v 0x1000000000000000000000000) (.v 0x1010101010101011201120112011201)) .z)) .z) .e .e) (.nd (2396,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10000000100001a0a010a1a0a010a) (.v 0x1000000010000)) .z) (.b (.b (.v 0x1000000000000000000000000) (.v 0x1010101010101011201120112011201)) .z)) .z) .e .e)) (.nd (2426,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a010a010a010a) .z) (.b (.v 0x1000100010001000000000000000000) (.v 0x1000100010001000101010101010101))) (.b (.b (.v 0x10000000100000101010101010101) (.v 0x1010100010101000101010101010101)) (.b (.v 0x1010101010101010101010101010101) (.v 0x1010100010101000001000000010000)))) (.b (.b (.b (.v 0x1010100010101000001000000010000) .z) .z) .z)) (.nd (2419,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000001000000010a1a0a010a1a0a) (.v 0x1000000010000000100000001000000)) (.b (.v 0x100000001000000) (.v 0x100000001000000))) (.b (.b (.v 0x100000001000000) (.v 0x1000100010001000112011201120112)) (.b (.v 0x1000100010001000000000000000000) (.v 0x1010101010101010000000000000000)))) (.b (.b (.b (.v 0x1010101010101010000000000000000) .z) .z) .z)) .e .e) (.nd (2437,false,[(0,2,1,0),(0,2,1,0),(0,0,0,0)],.b (.b (.b (.b (.v 0x10001000100011a011c0101011c01) (.v 0x1010101010101011a011b0101011b01)) (.b (.v 0x101010101010101) .z)) (.b (.b (.v 0x10c0000010c0000000000000000) (.v 0x1a1b011b1b1b011b1a1401141b140114)) (.b (.v 0x1010101010101010000010100000101) (.v 0x1010101010101010101010101010101)))) (.b (.b (.b (.v 0x1010101010101010000010100000101) .z) .z) .z)) .e .e))) (.nd (2490,false,[(2,0,0,1),(1,0,0,1),(0,0,0,1)],.b (.b (.b (.b (.v 0x11c011a011c0101) .z) (.b (.v 0x1000100010001000000000000000000) (.v 0x113011a011301010101010101010101))) (.b (.b (.v 0xc0100000c0100000101010101010101) (.v 0x1010000000000000101010101010101)) (.b (.v 0x1010101010101010101010101010101) (.v 0x1010000010100000c010c1a0c010c01)))) (.b (.b (.b (.v 0x1010101010101010b010b1a0b010b01) .z) .z) .z)) (.nd (2473,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a1a01011a1a0101) .z) .z) (.b (.b (.v 0xa0a00000a0a0000000000000000) (.v 0x1201120112011201)) (.b .z (.v 0x1201120112011201)))) .z) (.nd (2463,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1011a1a01011a1a) .z) .z) (.b (.b (.v 0xa0a00000a0a00000000000000000000) (.v 0x112011201120112)) (.b .z (.v 0x112011201120112)))) .z) .e .e) (.nd (2489,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a1a01011a1a0101) .z) .z) (.b (.b (.v 0xa0a00000a0a00000000000000000000) (.v 0x1201120112011201)) (.b .z (.v 0x1201120112011201)))) .z) .e .e)) (.nd (2508,false,[(4,0,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0x1400000014240c620c240c010c) (.v 0x1300000013)) .z) (.b (.b (.v 0x240000002400000000000000000000) (.v 0x3230342032303010423044204230401)) .z)) .z) (.nd (2504,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1000101010001011a0a010a1a0a010a) (.v 0x101010101010101)) .z) (.b (.b (.v 0x10000000100000000000000000000) (.v 0x1010101010101011201120112011201)) .z)) .z) .e .e) (.nd (2510,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000001001a0a010a1a0a010a) (.v 0x100000001000000010000000100)) (.b (.v 0x10000000100) (.v 0x10000000100))) (.b (.b (.v 0x10000000100) (.v 0x10001000100011201120112011201)) (.b (.v 0x10001000100010000000000000000) (.v 0x1010101010101010000000000000000)))) (.b (.b (.b (.v 0x1010101010101010000000000000000) .z) .z) .z)) .e .e)))
-def cqm12 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (2387,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000000000000010a1a0a010a1a0a) (.v 0x1010000000100000100000000000000)) (.b (.v 0x1010001000100000101000000010000) (.v 0x1010001000100000101010101010101))) (.b (.b (.v 0x100000000000101010101010101) (.v 0x1000100010001000112011201120112)) (.b (.v 0x1010101010101010100010101000100) (.v 0x101000001000000010100000000)))) (.b (.b (.b (.v 0x101000001000000010100000000) .z) .z) .z)) cqs10 cqs11
-def cqm13 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (2235,false,[(6,0,0,3),(6,0,0,3),(1,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0x1d3343221d010101) .z) (.b (.v 0x1c3343221c0101010000000000000000) (.v 0x1c3343221c0101010000000000000000))) (.b (.b (.v 0xd0000000d00000000000000000000) (.v 0x153b153b153b1501)) (.b (.v 0x143b143b143b1401) (.v 0xd0000000d0000)))) (.b (.b (.b (.v 0x4000000040000) .z) .z) .z)) cqm9 cqm12
-def cqm14 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (1496,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1120112011201120000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x100000001000000)))) (.b (.b (.b (.v 0x100000001000000) .z) .z) .z)) cqm6 cqm13
-def cqs15 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (2587,false,[(4,0,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0x4230442042304010c240c420c240c01) (.v 0x323034203230301)) .z) (.b (.b (.v 0xc0000000c0000000000000000) (.v 0x13000000130000001400000014)) .z)) .z) (.nd (2554,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a010a010a010a) .z) (.b (.v 0x1000100010001000000000000000000) (.v 0x1000100010001000101010101010101))) (.b (.b (.v 0x10000000100000101010101010101) (.v 0x1010000010000000101010101010101)) (.b (.v 0x1010101010101010101010101010101) (.v 0x1010000010100000001000000010000)))) (.b (.b (.b (.v 0x1010000010100000001000000010000) .z) .z) .z)) (.nd (2538,true,[(6,0,3,1),(0,0,3,1),(0,0,3,1),(0,0,3,1)],.b (.b (.b (.b (.v 0x2d0d6a0d2d0d3c0d) .z) (.b (.v 0xd000d000d000d0000000000000000) (.v 0xc000c000c00002b0c6a0c2b0c3b0c))) (.b (.b (.v 0xd000d1d0d00001d2b0b6a0b2b0b3b0b) (.v 0xc000c1c0c0000000d4a0d1c0d4b0d1c)) (.b (.v 0xb4a0b1b0b4b0b1b0c000c1b0c00001b) (.v 0xc000c1b0c00001b0d000d1c00000000)))) (.b (.b (.b (.v 0xb000b1b0b00001b0c000c1c00000000) .z) .z) .z)) (.nd (2522,true,[(18,0,6,2),(0,0,0,2),(0,0,0,2)],.b (.b (.b (.b (.v 0xaa0a0000000000001c0caa0c1c0cea0c) (.v 0xaa0a0000000a0000aa0a000000000000)) (.b (.v 0x1b04aa001b040000aa0a0000000a0000) (.v 0x1b0baa001b0b0000aa0aaa0aaa0aea0a))) (.b (.b (.v 0xc32000000000000aa0aaa0aaa0aea0a) (.v 0x72327200720000001432140214721422)) (.b (.v 0x72327202727272221332130213721300) (.v 0xa2320000a20000001432000000000000)))) (.b (.b (.b (.v 0xa2320000a20000001332000000000000) .z) .z) .z)) (.nd (2520,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010100010100001a0a010a1a0a010a) (.v 0x101010101010101)) .z) (.b (.b (.v 0x10000000000000000000000000000) (.v 0x1010101010101011201120112011201)) .z)) .z) .e .e) .e) (.nd (2547,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000001000000010a1a0a010a1a0a) (.v 0x1000000010000000100000001000000)) (.b (.v 0x100000001000000) (.v 0x100000001000000))) (.b (.b (.v 0x100000001000000) (.v 0x1000100010001000112011201120112)) (.b (.v 0x1000100010001000000000000000000) (.v 0x1010101010101010000000000000000)))) (.b (.b (.b (.v 0x1010101010101010000000000000000) .z) .z) .z)) .e .e)) (.nd (2571,false,[(4,0,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0x4230442042304010c240c420c240c01) (.v 0x323034203230301)) .z) (.b (.b (.v 0xc0000000c0000000000000000) (.v 0x13000000130000001400000014)) .z)) .z) (.nd (2563,false,[(4,0,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0x4230442042304010c240c420c240c01) (.v 0x323034203230301)) .z) (.b (.b (.v 0xc0000000c0000000000000000) (.v 0x13000000130000001400000014)) .z)) .z) .e .e) (.nd (2579,false,[(4,0,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0x4230442042304010c240c420c240c01) (.v 0x323034203230301)) .z) (.b (.b (.v 0xc0000000c0000000000000000) (.v 0x13000000130000001400000014)) .z)) .z) .e .e))) (.nd (2611,false,[(4,0,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0x4230442042304010c240c420c240c01) (.v 0x323034203230301)) .z) (.b (.b (.v 0xc0000000c0000000000000000) (.v 0x13000000130000001400000014)) .z)) .z) (.nd (2595,false,[(4,0,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0x4230442042304010c240c420c240c01) (.v 0x323034203230301)) .z) (.b (.b (.v 0xc0000000c0000000000000000) (.v 0x13000000130000001400000014)) .z)) .z) (.nd (2590,true,[(12,0,11,3),(4,0,11,3),(2,0,10,1),(0,0,0,1),(0,0,0,1)],.b (.b (.b (.b (.v 0x4430482040101010e4c0e820e010e01) (.v 0x4430400040000000343038203010101)) (.b (.v 0xe4c00000e0000000343030003000000) (.v 0xd4c00000d0000002343000023000000))) (.b (.b (.v 0xe2c000000012343000023000000) (.v 0x1313000000010000141300000001)) (.b (.v 0x1313000000000000141300000000) (.v 0x13031300130001001d0e2c001d0001)))) (.b (.b (.b (.v 0x13131313131313010d1d0d2c0d1d0d01) .z) .z) .z)) .e .e) (.nd (2603,false,[(4,0,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0x4230442042304010c240c420c240c01) (.v 0x323034203230301)) .z) (.b (.b (.v 0xc0000000c0000000000000000) (.v 0x13000000130000001400000014)) .z)) .z) .e .e)) (.nd (2619,false,[(4,0,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0x4230442042304010c240c420c240c01) (.v 0x323034203230301)) .z) (.b (.b (.v 0xc0000000c0000000000000000) (.v 0x13000000130000001400000014)) .z)) .z) (.nd (2618,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010101010101010a010a010a010a01) (.v 0x1010101010101010101010101010101)) (.b (.v 0x10001000100010101010101010101) (.v 0x10001000100010001000100010001))) (.b (.b (.v 0x1000000010001000100010001) (.v 0x1000000010000000100000001)) (.b (.v 0x1000000010000000100000001) (.v 0x1000000010000000100000001)))) (.b (.b (.b (.v 0x1000000010000000100000001) .z) .z) .z)) .e .e) (.nd (2691,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10001000100010a010a010a010a01) (.v 0x10001000100010001000100010001)) (.b (.v 0x1010101010101010001000100010001) (.v 0x1010101010101010101010101010101))) (.b (.b (.v 0x100000001000101010101010101) (.v 0x100000001000000010000000100)) (.b (.v 0x100000001000000010000000100) (.v 0x100000001000000010000000100)))) (.b (.b (.b (.v 0x100000001000000010000000100) .z) .z) .z)) .e .e)))
-def cqs16 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (2845,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x112011201120112)) .z)) .z) (.nd (2819,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10000000100000a010a010a010a01) (.v 0x101010101010101)) .z) (.b (.b .z (.v 0x1010101010101010101010101010101)) .z)) .z) (.nd (2739,false,[(4,0,0,3),(4,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0xc340c320c340c01) .z) (.b (.v 0x14331432143314010000000000000000) (.v 0x33333332333333010000000000000000))) (.b (.b (.v 0x2400000024000000000000000000) .z) (.b .z (.v 0x4230400044304)))) (.b (.b (.b (.v 0x3230300034303) .z) .z) .z)) (.nd (2723,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a010a010a01) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0x100000001000000000000000000) (.v 0x1000100010001)) (.b (.v 0x1000100010001) (.v 0x10000000100)))) (.b (.b (.b (.v 0x10000000100) .z) .z) .z)) (.nd (2721,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a010a010a01) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0x100000001000000000000000000) (.v 0x1000100010001)) (.b (.v 0x1000100010001) (.v 0x10000000100)))) (.b (.b (.b (.v 0x10000000100) .z) .z) .z)) .e .e) .e) (.nd (2817,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1000000010a010a010a010a01) (.v 0x101010101010101)) .z) (.b (.b .z (.v 0x1010101010101010101010101010101)) .z)) .z) .e .e)) (.nd (2835,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a010a010a01) (.v 0x10000000100000000000000000000)) (.b (.v 0x1000000010000) (.v 0x101010101010101))) (.b (.b (.v 0x101010101010101) (.v 0x100000001000101010101010101)) (.b (.v 0x1010101010101010000010000000100) (.v 0x100000001000000000000000000)))) (.b (.b (.b (.v 0x100000001000000000000000000) .z) .z) .z)) (.nd (2833,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a010a010a01) (.v 0x1000000010000000000000000)) (.b (.v 0x100000001) (.v 0x101010101010101))) (.b (.b (.v 0x101010101010101) (.v 0x100000001000101010101010101)) (.b (.v 0x1010101010101010000010000000100) (.v 0x100000001000000000000000000)))) (.b (.b (.b (.v 0x100000001000000000000000000) .z) .z) .z)) .e .e) (.nd (2842,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010000010100000a010a010a010a01) (.v 0x1010000010100000101000001010000)) (.b (.v 0x10001000100000101000001010000) (.v 0x10001000100000101010101010101))) (.b (.b (.v 0x1000000000101010101010101) (.v 0x1000101010001000101010101010101)) (.b (.v 0x1010101010101010101010101010100) (.v 0x101000001000000000100000000)))) (.b (.b (.b (.v 0x101000001000000000100000000) .z) .z) .z)) .e .e))) (.nd (2865,false,[(0,4,0,3),(0,4,0,3),(0,0,0,3),(0,0,0,2)],.b (.b (.b (.b (.v 0x1501000015010d2a0d010d2d0d01) (.v 0x1401000014010000010100000101)) (.b (.v 0x1501000015010000130100001301) (.v 0x1c0100001c0100001d0100001d01))) (.b (.b (.v 0x1d0d00001d0d0000130100001301) (.v 0x12501000125012201250123012501)) (.b (.v 0x12301000123010001230100012301) (.v 0x220d230d230d230d00052c0500052c05)))) (.b (.b (.b (.v 0x2223232323232323000c2c0c000c2c0c) .z) .z) .z)) (.nd (2847,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x112011201120112)) .z)) .z) (.nd (2846,false,[(4,0,7,3),(2,0,7,1),(0,0,0,1),(0,0,0,1)],.b (.b (.b (.b (.v 0x1b0100001b0000000d010d3a0d010d01) (.v 0x1b0100001b0000002a0100002a000000)) (.b (.v 0xd0100000d0000002a0100002a000000) (.v 0xc0100000c0000000101000001000000))) (.b (.b (.v 0xd2b000000002a0100002a000000) (.v 0x100011a01000000011a011a011a0101)) (.b (.v 0x100011a010000000100011a01000000) (.v 0x1a1a1a1a1a1a1a01001c0d2b001c0000)))) (.b (.b (.b (.v 0x1a1a1a1a1a1a1a010c1c0c2b0c1c0c00) .z) .z) .z)) .e .e) (.nd (2857,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa1a0a010a1a0a01) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x1201120112011201)) .z)) .z) .e .e)) (.nd (2945,true,[(0,10,2,6),(0,10,2,6),(0,0,2,1),(0,0,2,0)],.b (.b (.b (.b (.v 0x6a051c006b051c0d6a0d1d0d6b0d1d) (.v 0xa6a0a6a0a6b0b6b006a0c1c006b0c1c)) (.b (.v 0xa6a0000346b0a6a0a6a0a6b0b6b) (.v 0xa6a00000b6b00000a6a0000346b))) (.b (.b (.v 0x320d0000340d00000a6a00000b6b) (.v 0x3214000034140000321500003415)) (.b (.v 0x3262000033630000326200003363) (.v 0x20c320c030c330c0215321503153315)))) (.b (.b (.b (.v 0x2323232033233330032323200323333) .z) .z) .z)) (.nd (2873,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa1a0a010a1a0a01) .z) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x1201120112011201)) .z)) .z) .e .e) (.nd (2949,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10001000100010a010a010a010a01) (.v 0x1010101010101010001000100010001)) (.b (.v 0x101010101010101) .z)) (.b (.b (.v 0x100000001000000000000000000) (.v 0x100000001000000010000000100)) (.b (.v 0x101000001010000010100000101) (.v 0x1010101010101010101010101010101)))) (.b (.b (.b (.v 0x1010101010101010000010100000101) .z) .z) .z)) .e .e)))
-def cqm17 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (2695,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10001000100010a010a010a010a01) (.v 0x10001000100010001000100010001)) (.b (.v 0x1010101010101010001000100010001) (.v 0x1010101010101010101010101010101))) (.b (.b (.v 0x100000001000101010101010101) (.v 0x100000001000000010000000100)) (.b (.v 0x100000001000000010000000100) (.v 0x100000001000000010000000100)))) (.b (.b (.b (.v 0x100000001000000010000000100) .z) .z) .z)) cqs15 cqs16
-def cqs18 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3113,false,[(1,4,0,0),(0,2,0,0)],.b (.b (.b (.b (.v 0xa0a010a030101010b0a010a0b010101) (.v 0xa0a010a03010101)) .z) (.b (.b (.v 0xb0b00000b0b0000000000000000) (.v 0x121a000001010000031a00000301)) (.b .z (.v 0x2201220122010b011301130113011301)))) .z) (.nd (3085,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010101010101012a011a012a011a01) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a000000000000000000) (.v 0x100000001000000010000000100)) (.b .z (.v 0x1010101010101012212221222122212)))) .z) (.nd (2979,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) (.v 0x10000000100000000000000000000)) (.b (.v 0x10000000100000001000000010000) (.v 0x10000000100000001000000010000))) (.b (.b (.v 0x1000000010000) .z) (.b (.v 0x1010101010101010101010101010101) (.v 0x112011201120112)))) (.b (.b (.b (.v 0x1000100010001000100010001000100) .z) .z) .z)) (.nd (2963,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) (.b (.v 0x1010001010100000000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0x100000000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) (.nd (2961,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) (.b (.v 0x10101000101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0x100000001000000000000000000) .z) (.b .z (.v 0x112011201120112)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) .e .e) .e) (.nd (2995,true,[(0,4,0,3),(0,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.v 0xc820c240c430c24) .z) (.b (.v 0x14000000140000000000000000000000) (.v 0x13000000130000000000000000000000))) (.b (.b (.v 0x2400000000000000000000000000) .z) (.b .z (.v 0x6204230443042304)))) (.b (.b (.b (.v 0x6203230343032303) .z) .z) .z)) .e .e)) (.nd (3101,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10101010101010101011a0101011a01) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a000000000000000000) (.v 0x100000001000000010000000100)) (.b .z (.v 0x1010101010101010112011201120112)))) .z) (.nd (3087,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1010101010101012a011a012a011a01) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) (.v 0x1000000010000000100000001000000)) (.b .z (.v 0x1010101010101012212221222122212)))) .z) .e .e) (.nd (3103,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10101010101010101011a0101011a01) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) (.v 0x1000000010000000100000001000000)) (.b .z (.v 0x1010101010101010112011201120112)))) .z) .e .e))) (.nd (3165,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) .z) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x112011201120112)))) .z) (.nd (3131,false,[(6,0,5,0),(6,0,5,0),(0,0,0,0)],.b (.b (.b (.b (.v 0x23230b3a233b3b011c232c3a1c3b2c01) (.v 0x23230b3a233b3b01)) .z) (.b (.b (.v 0xc0c00000c0000000000000000000000) (.v 0x13030000130000001403000014000000)) (.b .z (.v 0x1b031b031b031b031424142414241424)))) .z) (.nd (3115,true,[(8,0,7,0),(0,0,7,0),(0,0,7,0),(0,0,2,0)],.b (.b (.b (.b (.v 0x136323a2146424011d632da21d642d01) (.v 0x136323a214642401)) .z) (.b (.b (.v 0xd0d00000d0d0000000000000000) (.v 0x333000004340000053300000534)) (.b .z (.v 0xb1b0b1b0b1b0c1c1525152515251525)))) .z) .e .e) (.nd (3143,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100010001000100010a010a010a010a) (.v 0x1010101010101010100010001000100)) (.b (.v 0x101000001010101010101010101) (.v 0x101000001010000010100000101))) (.b (.b (.v 0x1000000010000000000010100000101) (.v 0x1000000010000000100000001000000)) (.b (.v 0x1000000010000000100000001000000) (.v 0x1010101010101010101010101010101)))) (.b (.b (.b (.v 0x1010101010101010101000101010001) .z) .z) .z)) .e .e)) (.nd (3177,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a0a010a1a0a010a) .z) .z) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x1201120112011201)))) .z) (.nd (3167,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) .z) .e .e) (.nd (3192,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1000100010001001a0a010a1a0a010a) (.v 0x1010101010101010100010001000100)) (.b (.v 0x101000001010101010101010101) (.v 0x101000001010000010100000101))) (.b (.b (.v 0xa0100000a0000000000010100000101) (.v 0x1010000010000000101000001000000)) (.b (.v 0x1010000010000000101000001000000) (.v 0x1010101010101011201120112011201)))) (.b (.b (.b (.v 0x1010101010101010001000100010001) .z) .z) .z)) .e .e)))
-def cqs19 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3295,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) .z) (.nd (3257,false,[(2,0,0,1),(2,0,0,1),(0,0,0,1)],.b (.b (.b (.b (.v 0x1c1b011a1c010101) .z) (.b (.v 0x1b1b011a1b0101010000000000000000) (.v 0x1b1b011a1b0101010000000000000000))) (.b (.b (.v 0xc0000000c0000000000000000000000) .z) (.b .z (.v 0xc010c010c010c01)))) (.b (.b (.b (.v 0xb010b010b010b01) .z) .z) .z)) (.nd (3231,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1011a0101011a01) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) (.nd (3229,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1011a0101011a01) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x112011201120112)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) .e .e) (.nd (3241,false,[(2,0,0,1),(0,0,0,1),(0,0,0,1)],.b (.b (.b (.b (.v 0x1c2b013a1c010101) .z) (.b (.v 0x1b2b013a1b0101010000000000000000) (.v 0x1b2b013a1b0101010000000000000000))) (.b (.b (.v 0xc0000000c000000000000000000) .z) (.b .z (.v 0xc010c010c010c01)))) (.b (.b (.b (.v 0xb010b010b010b01) .z) .z) .z)) .e .e)) (.nd (3271,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100010001000100010a010a010a010a) (.v 0x1010101010101010100010001000100)) (.b (.v 0x1010000000100000101010101010101) (.v 0x1010000000100000101000000010000))) (.b (.b (.v 0x1000000010000000101000000010000) (.v 0x1000000010000000100000001000000)) (.b (.v 0x1000000010000000100000001000000) (.v 0x1010101010101010101010101010101)))) (.b (.b (.b (.v 0x1010101010101010100010001000000) .z) .z) .z)) (.nd (3269,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x112001200120012010a2a0a010a2a0a) (.v 0x1010101010101010100000000000000)) (.b (.v 0x1010000000100000101010101010101) (.v 0x1010000000100000101000000010000))) (.b (.b (.v 0x1a0000001a000101000000010000) .z) (.b (.v 0x100000001000000010000000100) (.v 0x1000100010001000122012201220122)))) (.b (.b (.b (.v 0x1010101010101010100010001000000) .z) .z) .z)) .e .e) (.nd (3293,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) .z) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x112011201120112)))) .z) .e .e))) (.nd (3335,false,[(4,0,1,0),(0,0,1,0),(0,0,1,0)],.b (.b (.b (.b (.v 0x100010001000100013a011c013b011c) (.v 0x101010101010101013a011b013b011b)) (.b (.v 0x101010101010101) .z)) (.b (.b (.v 0x10c0000010c00000000000000000000) (.v 0x10b4a0b010b2b0b010c4a0c010c2b0c)) (.b (.v 0x1010101010101010101000001010000) (.v 0x1010101010101010101010101010101)))) (.b (.b (.b (.v 0x1010101010101010101000000000000) .z) .z) .z)) (.nd (3305,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a0a010a1a0a010a) .z) .z) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x1201120112011201)))) .z) (.nd (3304,true,[(8,0,5,1),(0,0,5,1),(0,0,5,1),(0,0,3,1),(0,0,2,1)],.b (.b (.b (.b (.v 0x25060006000600061e0e920e1e0e450e) (.v 0x34159215331554152505000500050005)) (.b (.v 0x1d1e0000001e00003414921433145414) (.v 0x1d1d0000001d00003425000000250000))) (.b (.b (.v 0xe1e00000e1e3434000000340000) (.v 0x1525000015250000162500001625)) (.b (.v 0x2444000024440000254400002544) (.v 0x15001544150015440e820e350e840e35)))) (.b (.b (.b (.v 0x24822444248423440d000d350d000035) .z) .z) .z)) .e .e) (.nd (3321,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a0a010a1a0a010a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x1201120112011201)))) .z) .e .e)) (.nd (3359,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1011a1a01011a1a) .z) .z) (.b (.b (.v 0xa0a00000a0a00000000000000000000) (.v 0x112011201120112)) (.b .z (.v 0x112011201120112)))) .z) (.nd (3357,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1011a1a01011a1a) .z) .z) (.b (.b (.v 0xa0a00000a0a0000000000000000) (.v 0x112011201120112)) (.b .z (.v 0x112011201120112)))) .z) .e .e) (.nd (3369,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a1a01011a1a0101) .z) .z) (.b (.b (.v 0xa0a00000a0a0000000000000000) (.v 0x1201120112011201)) (.b .z (.v 0x1201120112011201)))) .z) .e .e)))
-def cqm20 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3193,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a0a010a1a0a010a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x1201120112011201)))) .z) cqs18 cqs19
-def cqm21 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (2951,false,[(6,0,1,3),(1,0,1,3),(0,0,1,3),(0,0,1,3),(0,0,1,3)],.b (.b (.b (.b (.v 0xe000e000e000e000e520e2e0e530e2e) (.v 0xd520d2c0d530d230d000d000d000d00)) (.b (.v 0xc520c2c0c530b23) .z)) (.b (.b (.v 0x1e0e000e1e0e000e0000000000000000) (.v 0x1d0d000d1d0d000d1d0e000e1d0e000e)) (.b (.v 0x1c0c000c1b0c000c1c0d000d1b0d000d) (.v 0x1c0d000d1b0d000d1d0e620e1d0e3b0e)))) (.b (.b (.b (.v 0x1c0c620c1b0c3b031d0d000d1d0d000d) .z) .z) .z)) cqm17 cqm20
-def cqs22 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3425,false,[(0,2,1,3),(0,2,1,3),(0,2,1,3),(0,0,1,3)],.b (.b (.b (.b (.v 0x10d0000010d1a0d010d1c0d010d) (.v 0x101000001010000010c0000010c)) (.b (.v 0x10d0000010d0000010b0000010b) (.v 0x10c0000010c0000010c0000010c))) (.b (.b (.v 0x1d0d00001d0d0000010b0000010b) (.v 0xc0c0c000c0c0c000d0c0d000d0c0d)) (.b (.v 0xa0b0b0b0b0b0b0b0a0c0b0c0b0c0b0c) (.v 0x10b0100010b010a010c010b010c01)))) (.b (.b (.b (.v 0x10b0100010b0100010c0100010c01) .z) .z) .z)) (.nd (3416,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a010a010a010a) (.v 0x1010101010101010000000000000000)) (.b (.v 0x101010101010101) (.v 0x100000001000000))) (.b (.b (.v 0x100000001000000) .z) (.b (.v 0x1000000010000000100000001) (.v 0x1000000010101010101010101)))) (.b (.b (.b (.v 0x1010101010101010000000100000001) .z) .z) .z)) (.nd (3400,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a010a010a010a) (.v 0x1010101010101010000000000000000)) (.b (.v 0x101010101010101) (.v 0x10000000100))) (.b (.b (.v 0x10000000100) .z) (.b (.v 0x1000000010000000100000001) (.v 0x1000000010101010101010101)))) (.b (.b (.b (.v 0x1010101010101010000000100000001) .z) .z) .z)) (.nd (3399,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100010001000100010a010a010a010a) (.v 0x1010101010101010100010001000100)) (.b (.v 0x101010101010101) .z)) (.b (.b (.v 0x1000000010000000000000000000000) (.v 0x1000000010000000100000001000000)) (.b (.v 0x1010001010100010101000101010001) (.v 0x1010101010101010101010101010101)))) (.b (.b (.b (.v 0x1010101010101010101000101010001) .z) .z) .z)) (.nd (3393,false,[(0,3,2,2),(0,3,2,2),(0,0,2,0),(0,0,2,0)],.b (.b (.b (.b (.v 0x5010500050105120d010d010d010d) (.v 0x12010101130101010004010400040104)) (.b (.v 0x125000001251213011313130113) (.v 0x101000001010000012400000124))) (.b (.b (.v 0x1d0d00001d0d0000012300000123) (.v 0x1c0400001c0400001c0500001c05)) (.b (.v 0x131b0000131b0000131d0000131d) (.v 0x11301000113011201010101010101)))) (.b (.b (.b (.v 0x12011301010113010001010100010101) .z) .z) .z)) .e .e) .e) (.nd (3402,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a010a010a010a) .z) (.b (.v 0x100000001000000000000000000) (.v 0x1010101010101010000000000000000))) (.b .z (.b .z (.v 0x101010101010101)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) .e .e)) (.nd (3421,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) .z) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x112011201120112)))) .z) (.nd (3418,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a010a010a010a) .z) (.b (.v 0x1000000010000000000000000000000) (.v 0x1010101010101010000000000000000))) (.b .z (.b .z (.v 0x101010101010101)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) .e .e) (.nd (3423,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) .z) .e .e))) (.nd (3487,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1011a1a01011a1a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) .z) (.nd (3449,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a0a010a1a0a010a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x1201120112011201)))) .z) (.nd (3433,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a0a010a1a0a010a) .z) .z) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x1201120112011201)))) .z) .e .e) (.nd (3485,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1011a1a01011a1a) .z) .z) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x112011201120112)))) .z) .e .e)) (.nd (3513,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a1a01011a1a0101) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x1201120112011201)))) .z) (.nd (3497,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a1a01011a1a0101) .z) .z) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x1201120112011201)))) .z) .e .e) (.nd (3521,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100010001000000010a010a010a010a) (.v 0x1010101010101010100010001000000)) (.b (.v 0x101000000000101010101010101) (.v 0x101000000000000010100000100))) (.b (.b (.v 0x1000000000000000000010100000100) (.v 0x1000000000000000100000000000000)) (.b (.v 0x1010000000100000101000000010000) (.v 0x1010101010101000101010101010101)))) (.b (.b (.b (.v 0x1010101010101010101000100010000) .z) .z) .z)) .e .e)))
-def cqs23 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3551,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) .z) (.nd (3544,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a010a010a010a) (.v 0x1010101010101010000000000000000)) (.b (.v 0x101010101010101) (.v 0x100000001000000))) (.b (.b (.v 0x100000001000000) .z) (.b (.v 0x10000000100000001000000010000) (.v 0x10000000100000101010101010101)))) (.b (.b (.b (.v 0x1010101010101010001000000010000) .z) .z) .z)) (.nd (3528,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a010a010a010a) (.v 0x1010101010101010000000000000000)) (.b (.v 0x101010101010101) (.v 0x10000000100))) (.b (.b (.v 0x10000000100) .z) (.b (.v 0x10000000100000001000000010000) (.v 0x10000000100000101010101010101)))) (.b (.b (.b (.v 0x1010101010101010001000000010000) .z) .z) .z)) (.nd (3527,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100010001000100010a010a010a010a) (.v 0x1010101010101010100010001000100)) (.b (.v 0x101010101010101) .z)) (.b (.b (.v 0x1000000010000000000000000000000) (.v 0x1000000010000000100000001000000)) (.b (.v 0x1010000010100000101000001010000) (.v 0x1010101010101010101010101010101)))) (.b (.b (.b (.v 0x1010101010101010101000000010000) .z) .z) .z)) .e .e) (.nd (3530,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a010a010a010a) .z) (.b (.v 0x100000001000000000000000000) (.v 0x1010101010101010000000000000000))) (.b .z (.b .z (.v 0x101010101010101)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) .e .e)) (.nd (3548,false,[(4,0,3,0),(3,0,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0x115000000000000010d2a0d010d010d) (.v 0x1150000001500000114000000000000)) (.b (.v 0x115000000150000010b0000000b0000) (.v 0x101000000010000010c0000000c0000))) (.b (.b (.v 0xd25000000000000010b0000000b0000) (.v 0x4240400040000000524050005000000)) (.b (.v 0x131b1322131b1301051b0522051b0501) (.v 0x11b0100010000000125012201250101)))) (.b (.b (.b (.v 0x11b0100010000000125010001000000) .z) .z) .z)) (.nd (3546,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a010a010a010a) .z) (.b (.v 0x1000000010000000000000000000000) (.v 0x1010101010101010000000000000000))) (.b .z (.b .z (.v 0x101010101010101)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) .e .e) (.nd (3549,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) .z) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x112011201120112)))) .z) .e .e))) (.nd (3585,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x12011201120112010a1a0a010a1a0a01) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x10000000100000001000000010000)) .z)) .z) (.nd (3561,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a0a010a1a0a010a) .z) .z) (.b (.b (.v 0xa0000000a000000000000000000) .z) (.b .z (.v 0x1201120112011201)))) .z) (.nd (3553,false,[(0,4,3,7),(0,2,1,6),(0,0,1,0),(0,0,1,0)],.b (.b (.b (.b (.v 0x10d0000000d520d010d520d010d) (.v 0x101000000010000010c0000000c)) (.b (.v 0x133000000340000014200000042) (.v 0x142000000420000013300000034))) (.b (.b (.v 0x3b0d00002c0d00000000014200000042) (.v 0x3b0c1c0c2c0c1c0c3b0d1c002c0d1c00)) (.b (.v 0x32323232323232323232323232323232) (.v 0x32010001320100003201320132013201)))) (.b (.b (.b (.v 0x32010001320100003201000132010000) .z) .z) .z)) .e .e) (.nd (3577,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a0a010a1a0a010a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000000000) .z) (.b .z (.v 0x1201120112011201)))) .z) .e .e)) (.nd (3594,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x22012201220122010a2a0a010a2a0a01) (.v 0x101010101010101)) (.b (.v 0x12001200120012000000000000000000) (.v 0x100010001000100))) (.b (.b (.v 0xa1a00000a1a00000000000000000000) (.v 0x1010000010100000101000001010000)) .z)) .z) (.nd (3593,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x12011201120112010a1a0a010a1a0a01) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x10000000100000001000000010000)) .z)) .z) .e .e) (.nd (3598,false,[(4,0,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.v 0xc2b0c4a0c2b0c010c2c0c4a0c2c0c01) (.v 0xb2b0b4a0b2b0b01)) .z) (.b (.b (.v 0x1c0000001c00000000000000000000) (.v 0x1b0000001b0000001b0000001b0000)) (.b .z (.v 0x13001300130013001400140014001400)))) .z) .e .e)))
-def cqm24 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3523,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100010001000000010a010a010a010a) (.v 0x1010101010101010100010001000000)) (.b (.v 0x1010000000000000101010101010101) (.v 0x1010000000000000101000001000000))) (.b (.b (.v 0x1000000000000000101000001000000) (.v 0x1000000000000000100000000000000)) (.b (.v 0x1010000000100000101000000010000) (.v 0x1010101010101000101010101010101)))) (.b (.b (.b (.v 0x1010101010101010101010001010000) .z) .z) .z)) cqs22 cqs23
-def cqs25 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3761,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a010a010a01) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0x1000000010000000000000000000000) .z) (.b .z (.v 0x100010001000100)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) (.nd (3641,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x12011201120112010a1a0a010a1a0a01) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x10000000100000001000000010000)) .z)) .z) (.nd (3625,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x12011201120112010a1a0a010a1a0a01) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x10000000100000001000000010000)) .z)) .z) (.nd (3617,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x12011201120112010a1a0a010a1a0a01) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x10000000100000001000000010000)) .z)) .z) (.nd (3609,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x12011201120112010a1a0a010a1a0a01) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x10000000100000001000000010000)) .z)) .z) .e .e) .e) (.nd (3633,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x12011201120112010a1a0a010a1a0a01) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x10000000100000001000000010000)) .z)) .z) .e .e)) (.nd (3745,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1000000010a010a010a010a01) (.v 0x1000000010000000100000001)) (.b (.v 0x1010101010101010000000100000001) (.v 0x1010101010101010001000100010001))) (.b (.b (.v 0x1000000010000000101010101010101) (.v 0x1010101010101010100010001000100)) (.b (.v 0x1010101010101010100010001000100) (.v 0x1000000010000000100000001000000)))) (.b (.b (.b (.v 0x1000000010000000100000001000000) .z) .z) .z)) (.nd (3713,false,[(3,0,0,2),(0,0,0,2),(0,0,0,2)],.b (.b (.b (.b (.v 0x14001400140014000c2c0c420c2c0c01) (.v 0x13001300130013000000000000000000)) (.b (.v 0x142b1442142b14010000000000000000) (.v 0x132b1342132b13010000000000000000))) (.b (.b (.v 0x1c0c00001c0c00000000000000000000) .z) (.b .z (.v 0x1b0400001b040000)))) (.b (.b (.b (.v 0x1b0b00001b0b0000) .z) .z) .z)) .e .e) (.nd (3747,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10000000100000a010a010a010a01) (.v 0x10000000100000001000000010000)) (.b (.v 0x1010101010101010001000000010000) (.v 0x1010101010101010101010001010100))) (.b (.b (.v 0x1000000010000000101010001010100) (.v 0x1010101010101010100010001000100)) (.b (.v 0x1010101010101010100010001000100) (.v 0x1000000010000000100000001000000)))) (.b (.b (.b (.v 0x1000000010000000100000001000000) .z) .z) .z)) .e .e))) (.nd (3857,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a010a010a01) (.v 0x1000000010000000000000000)) (.b (.v 0x100000001) (.v 0x101010101010101))) (.b (.b (.v 0x101010101010101) (.v 0x1000000010000000101010101010101)) (.b (.v 0x1010101010101010100000001000000) (.v 0x1000000010000000000000000000000)))) (.b (.b (.b (.v 0x1000000010000000000000000000000) .z) .z) .z)) (.nd (3841,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1000000010a010a010a010a01) (.v 0x101010101010101)) .z) (.b (.b .z (.v 0x1010101010101010101010101010101)) .z)) .z) (.nd (3763,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a010a010a01) .z) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0x1000000010000000000000000000000) .z) (.b .z (.v 0x100010001000100)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) .e .e) (.nd (3843,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10000000100000a010a010a010a01) (.v 0x101010101010101)) .z) (.b (.b .z (.v 0x1010101010101010101010101010101)) .z)) .z) .e .e)) (.nd (3866,false,[(3,0,2,2),(3,0,2,2),(0,0,0,2),(0,0,0,2)],.b (.b (.b (.b (.v 0x25010000000000000d010d120d010d01) (.v 0x24010000000100000101000000000000)) (.b (.v 0x5010500050000002301000000010000) (.v 0x4010400040000000101011201010101))) (.b (.b (.v 0xd1d0000000000001301131213011301) (.v 0x1010100010000000101011201010101)) (.b (.v 0x1130112011301010113010001000000) (.v 0x1d1300001d000000051c000000000000)))) (.b (.b (.b (.v 0x1b1300001b000000041c000000000000) .z) .z) .z)) (.nd (3859,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a010a010a01) (.v 0x10000000100000000000000000000)) (.b (.v 0x1000000010000) (.v 0x101010101010101))) (.b (.b (.v 0x101010101010101) (.v 0x1000000010000000101010101010101)) (.b (.v 0x1010101010101010100000001000000) (.v 0x1000000010000000000000000000000)))) (.b (.b (.b (.v 0x1000000010000000000000000000000) .z) .z) .z)) .e .e) (.nd (3869,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x112011201120112)) .z)) .z) .e .e)))
-def cqs26 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3976,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1000101010000000a1a0a010a1a0a01) (.v 0x1010101010101010100010101000000)) (.b (.v 0x1000000000101010101010101) (.v 0x1000000000000010100000100))) (.b (.b (.v 0x10000000000000000010100000100) (.v 0x1010000010000000101000001000000)) (.b (.v 0x1010000010100000101000001010000) (.v 0x1010001010100001201120112011201)))) (.b (.b (.b (.v 0x1010101010101010001000100010000) .z) .z) .z)) (.nd (3897,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa1a0a010a1a0a01) .z) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x1201120112011201)) .z)) .z) (.nd (3881,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa1a0a010a1a0a01) .z) .z) (.b (.b (.v 0xa0000000a0000000000000000) (.v 0x1201120112011201)) .z)) .z) (.nd (3871,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x112011201120112)) .z)) .z) .e .e) (.nd (3882,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a010a010a01) .z) (.b (.v 0x10001000100010000000000000000) (.v 0x10001000100010101010101010101))) (.b (.b (.v 0x1000000010101010101010101) (.v 0x1000101010000000101010101010101)) (.b (.v 0x1010101010101010101010101010101) (.v 0x1000101010000010000000100000001)))) (.b (.b (.b (.v 0x1000101010000010000000100000001) .z) .z) .z)) .e .e)) (.nd (3971,true,[(18,0,6,2),(0,0,0,2),(0,0,0,2)],.b (.b (.b (.b (.v 0x14321400140000000c320c1c0c720c1c) (.v 0x13321302137213227232720072000000)) (.b (.v 0x14320000000000007232720272727222) (.v 0x1332000000000000a2320000a2000000))) (.b (.b (.v 0x1c0c000000000000a2320000a2000000) (.v 0xaa0a000000000000aa0a000000000000)) (.b (.v 0xaa0a0000000a0000aa0a0000000a0000) (.v 0xaa0aaa00aa0a00001b04aa041b04ea04)))) (.b (.b (.b (.v 0xaa0aaa0aaa0aea0a1b0baa001b0b0000) .z) .z) .z)) (.nd (3969,true,[(8,0,2,4),(0,0,2,4),(0,0,2,2),(0,0,2,1)],.b (.b (.b (.b (.v 0x500051c050000000d7a0d1d0d7b0d1d) (.v 0x147a143b147b143b0c000c1c0c000c00)) (.b (.v 0x1d34000000002b7a2b3b2b7b2b3b) (.v 0x24340000000000001c3b00001c00))) (.b (.b (.v 0x1d0d00000000000000002b3b00002b00) (.v 0x24140000241400002415000024150000)) (.b (.v 0x4333000043330000432c0000432c0000) (.v 0x43040004430400002c0d920d2c0d530d)))) (.b (.b (.b (.v 0x43139213431353132c1c001c001c0000) .z) .z) .z)) .e .e) (.nd (3973,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x10001000100010a010a010a010a01) (.v 0x1010101010101010001000100010001)) (.b (.v 0x101010101010101) .z)) (.b (.b (.v 0x100000001000000000000000000) (.v 0x100000001000000010000000100)) (.b (.v 0x10101000101000001010100010100) (.v 0x1010101010101010101010101010101)))) (.b (.b (.b (.v 0x1010101010101010001010100010000) .z) .z) .z)) .e .e))) (.nd (4001,true,[(0,6,5,11),(0,3,2,6),(0,0,2,1),(0,0,2,0)],.b (.b (.b (.b (.v 0x51c0000051c0de20d1d0de20d1d) (.v 0x22a2000022a200000c1c00000c1c)) (.b (.v 0x4ba2000044a2000062a2000062a2) (.v 0x62a2000062a200004ba2000044a2))) (.b (.b (.v 0x5b0d0000440d0000000062a2000062a2) (.v 0x5b142c1444142c145b152c0044152c00)) (.b (.v 0x82828282828282828282828282828282) (.v 0x820c000c820c000c8215821582158215)))) (.b (.b (.b (.v 0x82420042824200428242004282420042) .z) .z) .z)) (.nd (3987,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) (.b (.v 0x1000100010000000000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0x1000000000000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) (.nd (3985,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) (.b (.v 0x1000100010001000000000000000000) (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0x1000000010000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) .e .e) (.nd (3992,false,[(3,0,3,1),(3,0,3,1),(0,0,0,1),(0,0,0,1)],.b (.b (.b (.b (.v 0x1010100010000000d1d0d1a0d1d0d01) (.v 0x11b011a011b01010101010001000000)) (.b (.v 0xd1c000000000000011b011a011b0101) (.v 0xc1c000000000000251b000025000000))) (.b (.b (.v 0xd01000000000000231b000023000000) (.v 0x1010000000000002501000000000000)) (.b (.v 0x23010000000100002401000000010000) (.v 0x1010100010100000d010d220d010d01)))) (.b (.b (.b (.v 0x23012322230123010c010c000c010000) .z) .z) .z)) .e .e)) (.nd (4017,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) (.b (.v 0x100000001000000000000000000) (.v 0x100000001000000000000000000))) (.b (.b (.v 0x1000000010000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) (.nd (4003,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) (.v 0x10000000100000000000000000000)) (.b (.v 0x10000000100000001000000010000) (.v 0x10000000100000001000000010000))) (.b (.b (.v 0x1000000010000) .z) (.b (.v 0x1010101010101010101010101010101) (.v 0x112011201120112)))) (.b (.b (.b (.v 0x1000100010001000100010001000100) .z) .z) .z)) .e .e) (.nd (4019,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0xa010a1a0a010a1a) .z) (.b (.v 0x1000000010000000000000000000000) (.v 0x1000000010000000000000000000000))) (.b (.b (.v 0x1000000000000000000000000000000) .z) (.b .z (.v 0x112011201120112)))) (.b (.b (.b (.v 0x101010101010101) .z) .z) .z)) .e .e)))
-def cqm27 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3870,false,[(2,0,3,1),(2,0,3,1),(2,0,3,1),(0,0,3,1)],.b (.b (.b (.b (.v 0xd0100000d0000000d010d1a0d010d01) (.v 0xc0100000c0000000c0100000c000000)) (.b (.v 0xd010000000000000b0100000b000000) (.v 0xc010000000000000101000001000000))) (.b (.b (.v 0xd1d0000000000000b0100000b000000) (.v 0x10c010001000000010c010a010c0101)) (.b (.v 0x10b010001000000010b010001000000) (.v 0xc0b0c0a0c0b0c010d0c0d000d000000)))) (.b (.b (.b (.v 0xb0b0b0a0b0b0b010c0c0c000c000000) .z) .z) .z)) cqs25 cqs26
-def cqm28 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3601,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x12011201120112010a1a0a010a1a0a01) (.v 0x101010101010101)) .z) (.b (.b (.v 0xa0000000a00000000000000000000) (.v 0x10000000100000001000000010000)) .z)) .z) cqm24 cqm27
-def cqm29 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3385,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x1a1a01011a1a0101) .z) .z) (.b (.b (.v 0xa0a00000a0a00000000000000000000) (.v 0x1201120112011201)) (.b .z (.v 0x1201120112011201)))) .z) cqm21 cqm28
-def cqm30 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (2515,false,[(0,0,0,0)],.b (.b (.b (.b (.v 0x100000000000000010a1a0a010a1a0a) (.v 0x1010000000100000100000000000000)) (.b (.v 0x1010100010000000101000000010000) (.v 0x1010100010000000101010101010101))) (.b (.b (.v 0x1000000000000000101010101010101) (.v 0x1000100010000000112011201120112)) (.b (.v 0x1010101010101010101010101010100) (.v 0x1010000010000000101000000000000)))) (.b (.b (.b (.v 0x1010000010000000101000000000000) .z) .z) .z)) cqm14 cqm29
-abbrev bstPot144 := cqm30
-theorem ok_cqs0 : cqs0.all checkPot144 = true := by decide
-theorem ok_cqs1 : cqs1.all checkPot144 = true := by decide
-theorem ok_cqm2 : cqm2.all checkPot144 = true := by simp only [cqm2, BST.all, ok_cqs0, ok_cqs1, Bool.and_true]; decide
-theorem ok_cqs3 : cqs3.all checkPot144 = true := by decide
-theorem ok_cqs4 : cqs4.all checkPot144 = true := by decide
-theorem ok_cqm5 : cqm5.all checkPot144 = true := by simp only [cqm5, BST.all, ok_cqs3, ok_cqs4, Bool.and_true]; decide
-theorem ok_cqm6 : cqm6.all checkPot144 = true := by simp only [cqm6, BST.all, ok_cqm2, ok_cqm5, Bool.and_true]; decide
-theorem ok_cqs7 : cqs7.all checkPot144 = true := by decide
-theorem ok_cqs8 : cqs8.all checkPot144 = true := by decide
-theorem ok_cqm9 : cqm9.all checkPot144 = true := by simp only [cqm9, BST.all, ok_cqs7, ok_cqs8, Bool.and_true]; decide
-theorem ok_cqs10 : cqs10.all checkPot144 = true := by decide
-theorem ok_cqs11 : cqs11.all checkPot144 = true := by decide
-theorem ok_cqm12 : cqm12.all checkPot144 = true := by simp only [cqm12, BST.all, ok_cqs10, ok_cqs11, Bool.and_true]; decide
-theorem ok_cqm13 : cqm13.all checkPot144 = true := by simp only [cqm13, BST.all, ok_cqm9, ok_cqm12, Bool.and_true]; decide
-theorem ok_cqm14 : cqm14.all checkPot144 = true := by simp only [cqm14, BST.all, ok_cqm6, ok_cqm13, Bool.and_true]; decide
-theorem ok_cqs15 : cqs15.all checkPot144 = true := by decide
-theorem ok_cqs16 : cqs16.all checkPot144 = true := by decide
-theorem ok_cqm17 : cqm17.all checkPot144 = true := by simp only [cqm17, BST.all, ok_cqs15, ok_cqs16, Bool.and_true]; decide
-theorem ok_cqs18 : cqs18.all checkPot144 = true := by decide
-theorem ok_cqs19 : cqs19.all checkPot144 = true := by decide
-theorem ok_cqm20 : cqm20.all checkPot144 = true := by simp only [cqm20, BST.all, ok_cqs18, ok_cqs19, Bool.and_true]; decide
-theorem ok_cqm21 : cqm21.all checkPot144 = true := by simp only [cqm21, BST.all, ok_cqm17, ok_cqm20, Bool.and_true]; decide
-theorem ok_cqs22 : cqs22.all checkPot144 = true := by decide
-theorem ok_cqs23 : cqs23.all checkPot144 = true := by decide
-theorem ok_cqm24 : cqm24.all checkPot144 = true := by simp only [cqm24, BST.all, ok_cqs22, ok_cqs23, Bool.and_true]; decide
-theorem ok_cqs25 : cqs25.all checkPot144 = true := by decide
-theorem ok_cqs26 : cqs26.all checkPot144 = true := by decide
-theorem ok_cqm27 : cqm27.all checkPot144 = true := by simp only [cqm27, BST.all, ok_cqs25, ok_cqs26, Bool.and_true]; decide
-theorem ok_cqm28 : cqm28.all checkPot144 = true := by simp only [cqm28, BST.all, ok_cqm24, ok_cqm27, Bool.and_true]; decide
-theorem ok_cqm29 : cqm29.all checkPot144 = true := by simp only [cqm29, BST.all, ok_cqm21, ok_cqm28, Bool.and_true]; decide
-theorem ok_cqm30 : cqm30.all checkPot144 = true := by simp only [cqm30, BST.all, ok_cqm14, ok_cqm29, Bool.and_true]; decide
-theorem ok_bstPot144 : bstPot144.all checkPot144 = true := ok_cqm30
-def crs0 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (1311,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x1012a1a01012a1a) (.v 0x101012201010122)) (.b .z (.v 0x101010101010101))) .z) .z) (.b (.b (.b (.b (.v 0x101010101010101) .z) (.b (.v 0x101010101010101) (.v 0xa0a0000000a00000000000000000000))) (.b (.b (.v 0x1120000001200000112011201120112) (.v 0x11a011a011a011a0000000000000000)) (.b (.v 0x1010000000100000000000000000000) .z))) (.b (.b .z (.b .z (.v 0x1010101010101010000000000000000))) (.b (.b .z (.v 0x1010101010101010000000000000000)) .z)))) (.b (.b (.b (.b .z (.b .z (.v 0x1010000000100000000000000000000))) (.b (.b .z (.v 0x1010000000100000000000000000000)) .z)) .z) .z)) (.nd (1309,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x1012a1a01012a1a) (.v 0x101012201010122)) (.b .z (.v 0x101010101010101))) .z) .z) (.b (.b (.b (.b (.v 0x101010101010101) .z) (.b (.v 0x101010101010101) (.v 0xa0a00000a0a0000000000000000))) (.b (.b (.v 0x112000001120112011201120112) (.v 0x11a011a011a011a0000000000000000)) (.b (.v 0x101000001010000000000000000) .z))) (.b (.b .z (.b .z (.v 0x1010101010101010000000000000000))) (.b (.b .z (.v 0x1010101010101010000000000000000)) .z)))) (.b (.b (.b (.b .z (.b .z (.v 0x101000001010000000000000000))) (.b (.b .z (.v 0x101000001010000000000000000)) .z)) .z) .z)) (.nd (789,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x2200000022000a3a0a1a0a010a1a) .z) (.b (.v 0x2a012a012a012a010000000000000000) .z)) (.b (.b .z (.v 0x101000001010000000000000000)) (.b (.v 0x101000001010000000000000000) (.v 0x101000001010000000000000000)))) (.b (.b (.b (.v 0x101000001010000000000000000) (.v 0x101000001010000000000000000)) (.b (.v 0x101000001010000000000000000) (.v 0x10001000100010000000000000000))) (.b (.b (.v 0x10001000100010000000000000000) (.v 0x1010101010101010000000000000000)) (.b (.v 0x1010101010101010000000000000000) (.v 0x10001000100010000000000000000))))) (.b (.b (.b (.b (.v 0x10001000100010000000000000000) (.v 0x10001000100010000000000000000)) (.b (.v 0x10001000100010000000000000000) (.v 0xa0000000a0000000000000000))) (.b (.b (.v 0x3212011232120112) (.v 0x10000000100)) (.b (.v 0x10100000101) (.v 0x10000000100)))) (.b (.b (.b (.v 0x10000000100) (.v 0x1010100010101)) (.b (.v 0x1010100010101) (.v 0x101010101010101))) (.b (.b (.v 0x101010101010101) (.v 0x101010101010101)) (.b (.v 0x101010101010101) (.v 0x10100000101)))))) (.b (.b (.b (.b (.b (.v 0x10100000101) (.v 0x10100000101)) (.b (.v 0x10100000101) (.v 0x10100000101))) (.b (.b (.v 0x10100000101) (.v 0x10100000101)) (.b (.v 0x10100000101) .z))) .z) .z)) .e .e) .e) (.nd (1815,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x1010000010000000a010a1a0a010a1a) (.v 0x1010000010000000000000000000000)) (.b (.v 0x1010101010101010000000000000000) (.v 0x1010000010000000000000000000000))) (.b (.b (.v 0x1010000010000000000000000000000) (.v 0x1010000010000000000000000000000)) (.b (.v 0x1010000010000000000000000000000) (.v 0x1010000010000000000000000000000)))) (.b (.b (.b (.v 0x1010000010000000000000000000000) (.v 0x1010000010000000000000000000000)) (.b (.v 0x1010000010000000000000000000000) (.v 0x1010101010101000000000000000000))) (.b (.b (.v 0x1010101010101000000000000000000) (.v 0x1010101010101010000000000000000)) (.b (.v 0x1010101010101010000000000000000) (.v 0x10000000000000000000000000000))))) (.b (.b (.b (.b (.v 0x1010100010000000000000000000000) (.v 0x10000000000000000000000000000)) (.b (.v 0x1010100010000000000000000000000) (.v 0xa0000000a00000000000000000000))) (.b (.b (.v 0x112011201120112) (.v 0x100010001000000)) (.b (.v 0x1000000010000) (.v 0x100010001000000)))) (.b (.b (.b (.v 0x100010001000000) (.v 0x100010001000000)) (.b (.v 0x100010001000000) (.v 0x101010101010101))) (.b (.b (.v 0x101010101010100) (.v 0x100010001000000)) (.b (.v 0x101010101010101) (.v 0x101000000000000)))))) (.b (.b (.b (.b (.b (.v 0x101000000000000) (.v 0x101000000010000)) (.b (.v 0x101000000010000) .z)) (.b (.b (.v 0x101000000010000) .z) (.b (.v 0x101000000010000) .z))) .z) .z)) .e .e)
-def crs1 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (2968,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0xa1a0a010a1a0a01) .z) (.b (.v 0x101010101010101) .z)) (.b .z (.b (.v 0x101000101010000) (.v 0x101000101010000)))) (.b (.b (.b .z (.v 0x101010101010101)) (.b .z (.v 0x101010101010101))) .z)) (.b (.b .z (.b (.b (.v 0x12011201120112010000000000000000) .z) .z)) (.b (.b (.b .z (.v 0x1000000000000000000000000)) (.b (.v 0x1000000000000000000000000) (.v 0x1000000000000000000000000))) (.b (.b (.v 0x1000000000000000000000000) (.v 0x1000000000000000000000000)) (.b (.v 0x1000000000000000000000000) (.v 0x1010101010101010000000000000000)))))) (.b (.b (.b (.b (.b (.v 0x1000000010000000000000000) (.v 0x1000000010000000000000000)) (.b (.v 0x1010101010101010000000000000000) .z)) (.b (.b (.v 0x1000000010000000000000000) .z) (.b (.v 0x1000000010000000000000000) .z))) .z) .z)) (.nd (2867,true,[(0,4,0,3),(0,0,0,3),(0,0,0,3)],.b (.b (.b (.b (.b (.b (.v 0x14000000140000000c6a0c9a0c2c0c3c) .z) (.b (.v 0x14000000140000000000000000000000) .z)) .z) (.b .z (.b .z (.b .z (.v 0x14000000140000000000000000000000))))) (.b (.b (.b (.b .z (.v 0x13000000130000000000000000000000)) (.b .z (.v 0xc000000000000000000000000))) (.b (.b (.v 0x6292249244922434) .z) (.b (.v 0x6204240443042404) .z))) .z)) (.b (.b (.b (.b .z (.b .z (.v 0x6204230443042304))) (.b (.b .z (.v 0x6203230343032303)) .z)) .z) .z)) (.nd (2545,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x2212000022123a0a1a0a3a0a1a0a) .z) (.b (.v 0x101000001010000000000000000) .z)) .z) (.b .z (.b .z (.b .z (.v 0x101000001010000000000000000))))) (.b (.b (.b (.b .z (.v 0x101000001010000000000000000)) (.b .z (.v 0xa0000000a00000000000000000000))) (.b (.b (.v 0x112321201123212) (.v 0x1a001a001a001a)) (.b (.v 0x12a012a012a012a) .z))) (.b (.b .z (.b .z (.v 0x1000100010001))) (.b (.b .z (.v 0x1000100010001)) .z)))) (.b (.b (.b (.b .z (.b .z (.v 0x101010101010101))) (.b (.b .z (.v 0x101010101010101)) .z)) .z) .z)) .e .e) .e) (.nd (2972,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0xa1a0a3a0a1a0a01) (.v 0x1222000012220000)) (.b (.v 0x101000001010000) .z)) (.b (.b (.v 0x101000001010000) (.v 0x101000001010000)) .z)) .z) (.b (.b (.b .z (.b .z (.v 0xa00000000000000000000000000))) (.b (.b (.v 0x12321201123212010000000000000000) (.v 0x2a012a012a012a010000000000000000)) (.b (.v 0x1a001a001a001a000000000000000000) (.v 0x1010101010101010000000000000000)))) (.b (.b (.b (.v 0x1010101010101010000000000000000) .z) .z) (.b .z (.b .z (.v 0x1000100010001000000000000000000)))))) (.b (.b (.b (.b (.b (.v 0x1000100010001000000000000000000) .z) .z) .z) .z) .z)) .e .e)
-def crm2 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (2513,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x10a1a0a010a1a0a) .z) (.b (.v 0x1010101010101010000000000000000) .z)) .z) (.b .z (.b (.b .z (.v 0x1010101010101010000000000000000)) (.b (.v 0x1010101010101010000000000000000) .z)))) (.b (.b (.b (.b (.v 0x1000101010001010000000000000000) .z) (.b (.v 0x1000101010001010000000000000000) .z)) (.b (.b (.v 0x112011201120112) .z) .z)) (.b (.b (.b .z (.v 0x100000001000000)) (.b (.v 0x100000001000000) (.v 0x101010101010101))) (.b (.b (.v 0x100000001000000) (.v 0x100000001000000)) (.b (.v 0x101010101010101) (.v 0x100000001000000)))))) (.b (.b (.b (.b (.b (.v 0x100000001000000) (.v 0x100000001000000)) (.b (.v 0x100000001000000) .z)) (.b (.b (.v 0x100000001000000) .z) (.b (.v 0x100000001000000) .z))) .z) .z)) crs0 crs1
-def crs3 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3395,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x10a010a010a010a) .z) (.b (.v 0x101010101010101) .z)) (.b (.b (.v 0x100000001000000) (.v 0x100000001000000)) (.b (.v 0x100000001000000) (.v 0x100000001000000)))) (.b (.b (.b (.v 0x100000001000000) (.v 0x101010101010101)) (.b (.v 0x100000001000000) (.v 0x101010101010101))) (.b (.b (.v 0x100000001000000) (.v 0x100000001000000)) (.b (.v 0x100000001000000) (.v 0x100000001000000))))) (.b (.b (.b (.b .z (.v 0x100000001000000)) (.b .z (.v 0x100000001000000))) (.b (.b (.v 0x1010101010101010000000000000000) .z) .z)) (.b .z (.b .z (.b .z (.v 0x1010101010101010000000000000000)))))) (.b (.b (.b (.b (.b (.v 0x1000101010001010000000000000000) (.v 0x1000101010001010000000000000000)) (.b (.v 0x1010101010101010000000000000000) .z)) (.b (.b (.v 0x1000101010001010000000000000000) .z) (.b (.v 0x1000101010001010000000000000000) .z))) .z) .z)) (.nd (3320,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x1a0a3a0a1a0a3a0a) (.v 0x22000000220000)) (.b (.v 0x12a012a012a012a) .z)) (.b (.b (.v 0x100010001000000) (.v 0x100010001000000)) (.b (.v 0x100010001000000) (.v 0x100010001000000)))) (.b (.b (.b (.v 0x100010001000000) (.v 0x101010101010101)) (.b (.v 0x100010001000000) (.v 0x101010101010101))) (.b (.b (.v 0x101000000010000) (.v 0x101000000010000)) (.b (.v 0x101000000010000) (.v 0x101000000010000))))) (.b (.b (.b (.b .z (.v 0x101000000010000)) (.b .z (.v 0xa0000000a0000000101000000010000))) (.b (.b (.v 0x12011232120112320000000000000000) (.v 0x1010000010000000000000000000000)) (.b (.v 0x10000000000000000000000000000) (.v 0x1010000010000000000000000000000)))) (.b (.b (.b (.v 0x1010000010000000000000000000000) (.v 0x1010000010000000000000000000000)) (.b (.v 0x1010000010000000000000000000000) (.v 0x1010000010000000000000000000000))) (.b (.b (.v 0x1010000010000000000000000000000) (.v 0x1010000010000000000000000000000)) (.b (.v 0x1010000010000000000000000000000) (.v 0x1010101010101010000000000000000)))))) (.b (.b (.b (.b (.b (.v 0x1010101010101000000000000000000) (.v 0x1010101010101000000000000000000)) (.b (.v 0x1010101010101010000000000000000) (.v 0x10000000000000000000000000000))) (.b (.b (.v 0x1010100010000000000000000000000) (.v 0x10000000000000000000000000000)) (.b (.v 0x1010100010000000000000000000000) .z))) .z) .z)) (.nd (3176,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x1a0a010a1a0a010a) (.v 0x10100000101)) (.b (.v 0x101010101010101) (.v 0x10100000101))) (.b (.b (.v 0x10000000100) (.v 0x10000000100)) (.b (.v 0x1010100010101) (.v 0x1010100010101)))) (.b (.b (.b (.v 0x101010101010101) (.v 0x101010101010101)) (.b (.v 0x101010101010101) (.v 0x101010101010101))) (.b (.b (.v 0x10100000101) (.v 0x10100000101)) (.b (.v 0x10100000101) (.v 0x10100000101))))) (.b (.b (.b (.b (.v 0x10100000101) (.v 0x10100000101)) (.b (.v 0x10100000101) (.v 0xa0000000a000000010100000101))) (.b (.b (.v 0x12011201120112010000000000000000) (.v 0x100000001000000000000000000)) (.b (.v 0x10001000100010000000000000000) .z))) (.b (.b (.b .z (.v 0x101000001010000000000000000)) (.b (.v 0x101000001010000000000000000) (.v 0x101000001010000000000000000))) (.b (.b (.v 0x101000001010000000000000000) (.v 0x101000001010000000000000000)) (.b (.v 0x101000001010000000000000000) (.v 0x1010101010101010000000000000000)))))) (.b (.b (.b (.b (.b (.v 0x10001000100010000000000000000) (.v 0x1010101010101010000000000000000)) (.b (.v 0x1010101010101010000000000000000) (.v 0x10001000100010000000000000000))) (.b (.b (.v 0x10001000100010000000000000000) (.v 0x10001000100010000000000000000)) (.b (.v 0x10001000100010000000000000000) .z))) .z) .z)) .e .e) .e) (.nd (3420,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x10a2a0a010a010a) (.v 0x12000000120000)) (.b (.v 0x1000000010000) .z)) (.b (.b (.v 0x1000000010000) (.v 0x1000000010000)) .z)) .z) (.b (.b (.b .z (.b .z (.v 0xa00000000000000000000000000))) (.b (.b (.v 0x1220101012201010000000000000000) (.v 0x1a011a011a011a010000000000000000)) (.b .z (.v 0x1010101010101010000000000000000)))) (.b (.b (.b (.v 0x1010101010101010000000000000000) .z) .z) .z))) .z) .e .e)
-def crs4 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3889,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x1200000012000a2a0a010a2a0a01) .z) (.b (.v 0x100000001000000000000000000) .z)) .z) (.b .z (.b .z (.b .z (.v 0x100000001000000000000000000))))) (.b (.b (.b (.b .z (.v 0x100000001000000000000000000)) (.b .z (.v 0xa0000000a00000000000000000000))) (.b (.b (.v 0x101220101012201) .z) (.b (.v 0x11a011a011a011a) .z))) .z)) (.b (.b (.b (.b .z (.b .z (.v 0x101010101010101))) (.b (.b .z (.v 0x101010101010101)) .z)) .z) .z)) (.nd (3850,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0xa010a010a010a01) .z) (.b (.v 0x1010101010101010000000000000000) .z)) (.b (.b .z (.v 0x1000000000000000000000000)) (.b (.v 0x1000000000000000000000000) (.v 0x1000000000000000000000000)))) (.b (.b (.b (.v 0x1000000000000000000000000) (.v 0x1000000000000000000000000)) (.b (.v 0x1000000000000000000000000) (.v 0x1000000000000000000000000))) (.b (.b (.v 0x1000000000000000000000000) (.v 0x1010101010101010000000000000000)) (.b (.v 0x1010101010101010000000000000000) (.v 0x1000000000000000000000000))))) (.b (.b (.b (.b (.v 0x1000000010000000000000000) (.v 0x1000000000000000000000000)) (.b (.v 0x1000000010000000000000000) .z)) (.b (.b (.v 0x101010101010101) .z) .z)) (.b (.b (.b .z (.v 0x101000101010000)) (.b (.v 0x101000101010000) (.v 0x101010101010101))) (.b (.b (.v 0x101000101010000) (.v 0x101000101010000)) (.b (.v 0x101010101010101) .z))))) .z) .e .e) (.nd (3891,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x12000000120000000a2a0a3a0a2a0a3a) .z) (.b (.v 0x1000000010000000000000000000000) .z)) .z) (.b .z (.b .z (.b .z (.v 0x1000000010000000000000000000000))))) (.b (.b (.b (.b .z (.v 0x1000000010000000000000000000000)) (.b .z (.v 0xa0000000000000000000000000000))) (.b (.b (.v 0x132223201322232) .z) (.b (.v 0x11a011a011a011a) .z))) .z)) (.b (.b (.b (.b .z (.b .z (.v 0x101010101010101))) (.b (.b .z (.v 0x101010101010101)) .z)) .z) .z)) .e .e)
-def crm5 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3532,true,[(4,0,3,0),(0,0,3,0),(0,0,3,0)],.b (.b (.b (.b (.b (.b (.v 0x7a0c4a0c010c010c) (.v 0x1400000014)) (.b (.v 0x1400000014) .z)) (.b (.b (.v 0x1400000014) (.v 0x1300000013)) .z)) .z) (.b (.b (.b .z (.b .z (.v 0xc0000000c0000000000000000000000))) (.b (.b (.v 0x72247242722401010000000000000000) (.v 0x4240442042404010000000000000000)) (.b .z (.v 0x4230442042304010000000000000000)))) (.b (.b (.b (.v 0x3230342032303010000000000000000) .z) .z) .z))) .z) crs3 crs4
-def crm6 : BST (ℕ × Bool × List (ℕ × ℕ × ℕ × ℕ) × CTree) := .nd (3129,false,[(0,0,0,0)],.b (.b (.b (.b (.b (.b (.v 0x22010101220101011a2a01011a010101) (.v 0x1010101010101010000000000000000)) (.b .z (.v 0x1010101010101010000000000000000))) (.b (.b (.v 0x1010101010101010000000000000000) .z) .z)) .z) (.b (.b (.b .z (.b .z (.v 0xa0a00000a0000000000000000000000))) (.b (.b (.v 0x12011201120112011201000012000000) (.v 0x101000001000000)) (.b (.v 0x1a011a011a011a01) (.v 0x101000001000000)))) (.b (.b (.b (.v 0x101000001000000) .z) .z) (.b .z (.b .z (.v 0x101010101010101)))))) (.b (.b (.b (.b (.b (.v 0x101010101010101) .z) .z) .z) .z) .z)) crm2 crm5
-abbrev bstPot624 := crm6
-theorem ok_crs0 : crs0.all checkPot624 = true := by decide
-theorem ok_crs1 : crs1.all checkPot624 = true := by decide
-theorem ok_crm2 : crm2.all checkPot624 = true := by simp only [crm2, BST.all, ok_crs0, ok_crs1, Bool.and_true]; decide
-theorem ok_crs3 : crs3.all checkPot624 = true := by decide
-theorem ok_crs4 : crs4.all checkPot624 = true := by decide
-theorem ok_crm5 : crm5.all checkPot624 = true := by simp only [crm5, BST.all, ok_crs3, ok_crs4, Bool.and_true]; decide
-theorem ok_crm6 : crm6.all checkPot624 = true := by simp only [crm6, BST.all, ok_crm2, ok_crm5, Bool.and_true]; decide
-theorem ok_bstPot624 : bstPot624.all checkPot624 = true := ok_crm6
-
-def hasCert (r : ℕ) : Bool :=
-  isSymbolic r || isSpecial19 r ||
-  (bstNever32.find Prod.fst r).isSome ||
-  (bstPot32.find Prod.fst r).isSome ||
-  (bstPot144.find Prod.fst r).isSome ||
-  (bstPot624.find Prod.fst r).isSome
-
-def checkCovPow (lo : ℕ) : ℕ → Bool
-  | 0 => hasCert lo
-  | d + 1 => checkCovPow lo d && checkCovPow (lo + 2 ^ d) d
-
-lemma checkCovPow_sound :
-    ∀ d lo, checkCovPow lo d = true → ∀ r, lo ≤ r → r < lo + 2 ^ d → hasCert r = true := by
+  | l (v : ℕ)
+  | n (left right : CTree)
+
+def checkTreeWith (chk : ℕ → ℕ → Bool) : ℕ → ℕ → CTree → Bool
+  | lo, 0, .l v => chk lo v
+  | lo, d + 1, .n left right => checkTreeWith chk lo d left && checkTreeWith chk (lo + Nat.shiftLeft 1 d) d right
+  | _, _, _ => false
+
+lemma checkTreeWith_sound {chk : ℕ → ℕ → Bool} :
+    ∀ d lo (t : CTree), checkTreeWith chk lo d t = true →
+      ∀ rule, lo ≤ rule → rule < lo + 2 ^ d → ∃ v, chk rule v = true := by
   intro d
   induction d with
   | zero =>
-    intro lo h r h1 h2
-    have : r = lo := by omega
-    subst this; exact h
-  | succ d' ih =>
-    intro lo h r h1 h2
-    simp only [checkCovPow, Bool.and_eq_true] at h
-    have hpow : 2 ^ (d' + 1) = 2 ^ d' + 2 ^ d' := by ring
-    by_cases hlt : r < lo + 2 ^ d'
-    · exact ih lo h.1 r h1 hlt
-    · exact ih (lo + 2 ^ d') h.2 r (by omega) (by omega)
+    intro lo t ht rule hlo hhi
+    cases t with
+    | l v =>
+      have hr : rule = lo := by omega
+      subst hr; exact ⟨v, ht⟩
+    | n _ _ => cases ht
+  | succ d ih =>
+    intro lo t ht rule hlo hhi
+    cases t with
+    | l _ => cases ht
+    | n left right =>
+      simp only [checkTreeWith, Bool.and_eq_true, shiftLeft_1] at ht
+      by_cases hmid : rule < lo + 2 ^ d
+      · exact ih lo left ht.1 rule hlo hmid
+      · apply ih (lo + 2 ^ d) right ht.2 rule (by omega)
+        rw [Nat.pow_succ] at hhi; omega
 
-theorem ok_cov0 : checkCovPow 0 8 = true := by decide
-theorem ok_cov1 : checkCovPow 256 8 = true := by decide
-theorem ok_cov2 : checkCovPow 512 8 = true := by decide
-theorem ok_cov3 : checkCovPow 768 8 = true := by decide
-theorem ok_cov4 : checkCovPow 1024 8 = true := by decide
-theorem ok_cov5 : checkCovPow 1280 8 = true := by decide
-theorem ok_cov6 : checkCovPow 1536 8 = true := by decide
-theorem ok_cov7 : checkCovPow 1792 8 = true := by decide
-theorem ok_cov8 : checkCovPow 2048 8 = true := by decide
-theorem ok_cov9 : checkCovPow 2304 8 = true := by decide
-theorem ok_cov10 : checkCovPow 2560 8 = true := by decide
-theorem ok_cov11 : checkCovPow 2816 8 = true := by decide
-theorem ok_cov12 : checkCovPow 3072 8 = true := by decide
-theorem ok_cov13 : checkCovPow 3328 8 = true := by decide
-theorem ok_cov14 : checkCovPow 3584 8 = true := by decide
-theorem ok_cov15 : checkCovPow 3840 8 = true := by decide
+end V11SoundTest
 
-lemma all_4096_covered (r : ℕ) (hr : r < 4096) : hasCert r = true := by
-  have hd : r / 256 < 16 := by omega
-  interval_cases hq : r / 256
-  · exact checkCovPow_sound 8 0 ok_cov0 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 256 ok_cov1 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 512 ok_cov2 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 768 ok_cov3 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 1024 ok_cov4 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 1280 ok_cov5 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 1536 ok_cov6 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 1792 ok_cov7 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 2048 ok_cov8 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 2304 ok_cov9 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 2560 ok_cov10 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 2816 ok_cov11 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 3072 ok_cov12 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 3328 ok_cov13 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 3584 ok_cov14 r (by omega) (by norm_num; omega)
-  · exact checkCovPow_sound 8 3840 ok_cov15 r (by omega) (by norm_num; omega)
-/-! ## Section 8: Main Theorem (`OMA.solution`) -/
+namespace V11A393317
+open OMA.S_oeis_a393317
+open V11SoundTest
+def decodeStep (rule : ℕ) (s : Bool) (b : ℕ) : Bool × Bool × Bool :=
+  let index := (if s then 0 else 2) + b % 2
+  let digit := rule / 8 ^ index % 8
+  (decide (4 ≤ digit), decide (2 ≤ digit % 4), decide (digit % 2 = 1))
 
-lemma fits_allOnes {n : ℕ} (hn : 0 < n) : fits n (2 ^ n - 1) := by
-  have h1 : 1 ≤ 2 ^ n := Nat.one_le_pow n 2 (by norm_num)
-  refine ⟨?_, by omega⟩
-  cases n with
-  | zero => omega
-  | succ m =>
-    cases m with
-    | zero => left; rfl
-    | succ m' =>
-      right
-      have h2 : 2 ^ (m' + 2) = 2 * 2 ^ (m' + 1) := by ring
-      have hp : 1 ≤ 2 ^ (m' + 1) := Nat.one_le_pow _ 2 (by norm_num)
-      simp only [Nat.add_sub_cancel]
+lemma step_eq_decode (rule : ℕ) (s : Bool) (L : List Bool) (h : ℕ) :
+    step rule ⟨s, L, h⟩ =
+      let (ns, w, isOut) := decodeStep rule s (h % 2)
+      if isOut then outward ns (2 * (h / 2) + w.toNat) L
+      else some ⟨ns, w :: L, h / 2⟩ := by
+  unfold step decodeStep
+  have hmod : (h % 2) % 2 = h % 2 := Nat.mod_mod h 2
+  simp only [hmod]
+  by_cases hd : (rule / 8 ^ ((if s then 0 else 2) + h % 2) % 8) % 2 = 1
+  · simp [hd]
+  · simp [- Bool.not_eq_true]
+
+lemma subRun_out {rule : ℕ} {s : Bool} {h : ℕ} {ns w : Bool}
+    (hd : decodeStep rule s (h % 2) = (ns, w, true)) :
+    SubRun rule s h 1 ns (2 * (h / 2) + w.toNat) := by
+  intro L
+  have hs : step rule ⟨s, L, h⟩ = outward ns (2 * (h / 2) + w.toNat) L := by
+    rw [step_eq_decode, hd]; rfl
+  rw [← hs]
+  exact Runs.one _
+
+lemma subRun_in {rule : ℕ} {s : Bool} {h : ℕ} {ns w : Bool}
+    {k₁ k₂ : ℕ} {es₁ es : Bool} {eh₁ eh : ℕ}
+    (hd : decodeStep rule s (h % 2) = (ns, w, false))
+    (h₁ : SubRun rule ns (h / 2) k₁ es₁ eh₁)
+    (h₂ : SubRun rule es₁ (2 * eh₁ + w.toNat) k₂ es eh) :
+    SubRun rule s h (1 + k₁ + k₂) es eh := by
+  intro L
+  have hs : step rule ⟨s, L, h⟩ = some ⟨ns, w :: L, h / 2⟩ := by
+    rw [step_eq_decode, hd]; rfl
+  have hr1 : Runs rule ⟨ns, w :: L, h / 2⟩ k₁ (some ⟨es₁, L, 2 * eh₁ + w.toNat⟩) := h₁ (w :: L)
+  have hr2 : Runs rule ⟨es₁, L, 2 * eh₁ + w.toNat⟩ k₂ (outward es eh L) := h₂ L
+  have h12 := runs_trans hr1 hr2
+  have heq : 1 + k₁ + k₂ = (k₁ + k₂) + 1 := by omega
+  rw [heq]
+  exact Runs.more hs h12
+
+lemma runs_none_decomp :
+    ∀ k : ℕ, ∀ {rule : ℕ} {s : Bool} {L : List Bool} {h : ℕ},
+      Runs rule ⟨s, L, h⟩ k none →
+        ∃ k₁ es eh, SubRun rule s h k₁ es eh ∧
+          ((L = [] ∧ k = k₁) ∨
+           (∃ bit L', L = bit :: L' ∧ ∃ k₂, k = k₁ + k₂ ∧
+             Runs rule ⟨es, L', 2 * eh + bit.toNat⟩ k₂ none)) := by
+  intro k
+  induction k using Nat.strong_induction_on with
+  | h k ih =>
+    intro rule s L h hr
+    rcases hd : decodeStep rule s (h % 2) with ⟨ns, w, isOut⟩
+    cases isOut
+    · have hs : step rule ⟨s, L, h⟩ = some ⟨ns, w :: L, h / 2⟩ := by
+        rw [step_eq_decode, hd]; rfl
+      obtain ⟨t, rfl, hrt⟩ := runs_of_step_some_none hs hr
+      obtain ⟨t₁, es₁, eh₁, hsub₁, htail₁⟩ := ih t (by omega) hrt
+      rcases htail₁ with ⟨hLw, _⟩ | ⟨bit, L', hLw, t₂, rfl, hrt₂⟩
+      · cases hLw
+      · injection hLw with hbw hLL
+        subst hbw; subst hLL
+        have ht1pos := subRun_pos hsub₁
+        obtain ⟨u₁, es₂, eh₂, hsub₂, htail₂⟩ := ih t₂ (by omega) hrt₂
+        refine ⟨1 + t₁ + u₁, es₂, eh₂, subRun_in hd hsub₁ hsub₂, ?_⟩
+        rcases htail₂ with ⟨rfl, rfl⟩ | ⟨bit2, L2, rfl, u₂, rfl, hru₂⟩
+        · exact Or.inl ⟨rfl, by omega⟩
+        · exact Or.inr ⟨bit2, L2, rfl, u₂, by omega, hru₂⟩
+    · have hsub := subRun_out hd
+      have hs : step rule ⟨s, L, h⟩ = outward ns (2 * (h / 2) + w.toNat) L := by
+        rw [step_eq_decode, hd]; rfl
+      cases L with
+      | nil =>
+        have hk := (runs_of_step_none hs hr).1
+        exact ⟨1, ns, 2 * (h / 2) + w.toNat, hsub, Or.inl ⟨rfl, hk⟩⟩
+      | cons bit L' =>
+        obtain ⟨t, rfl, hrt⟩ := runs_of_step_some_none hs hr
+        exact ⟨1, ns, 2 * (h / 2) + w.toNat, hsub,
+          Or.inr ⟨bit, L', rfl, t, by omega, hrt⟩⟩
+
+lemma runs_none_to_subRun {rule : ℕ} {s : Bool} {h k : ℕ}
+    (hr : Runs rule ⟨s, [], h⟩ k none) :
+    ∃ es eh, SubRun rule s h k es eh := by
+  obtain ⟨k₁, es, eh, hsub, htail⟩ := runs_none_decomp k hr
+  rcases htail with ⟨_, rfl⟩ | ⟨_, _, hnil, _⟩
+  · exact ⟨es, eh, hsub⟩
+  · cases hnil
+
+lemma subRun_inv {rule : ℕ} {s : Bool} {h k : ℕ} {es : Bool} {eh : ℕ}
+    (hr : SubRun rule s h k es eh) :
+    let (ns, w, isOut) := decodeStep rule s (h % 2)
+    if isOut then k = 1 ∧ es = ns ∧ eh = 2 * (h / 2) + w.toNat
+    else ∃ k₁ es₁ eh₁ k₂, k = 1 + k₁ + k₂ ∧
+      SubRun rule ns (h / 2) k₁ es₁ eh₁ ∧
+      SubRun rule es₁ (2 * eh₁ + w.toNat) k₂ es eh := by
+  rcases hd : decodeStep rule s (h % 2) with ⟨ns, w, isOut⟩
+  simp only []
+  cases isOut
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    have hs : step rule ⟨s, [], h⟩ = some ⟨ns, [w], h / 2⟩ := by
+      rw [step_eq_decode, hd]; rfl
+    obtain ⟨t, hk, hrt⟩ := runs_of_step_some_none hs (hr [])
+    obtain ⟨k₁, es₁, eh₁, hsub₁, htail₁⟩ := runs_none_decomp t hrt
+    rcases htail₁ with ⟨hnil, _⟩ | ⟨bit, L', hcons, k₂, ht, hrt₂⟩
+    · cases hnil
+    · injection hcons with hbw hL'
+      subst hbw; subst hL'
+      obtain ⟨es₂, eh₂, hsub₂⟩ := runs_none_to_subRun hrt₂
+      have hcomb := subRun_in hd hsub₁ hsub₂
+      obtain ⟨_, rfl, rfl⟩ := subRun_det hcomb hr
+      exact ⟨k₁, es₁, eh₁, k₂, by omega, hsub₁, hsub₂⟩
+  · simp only [↓reduceIte]
+    have hcand := subRun_out hd
+    exact subRun_det hr hcand
+
+lemma trailing_ones_decomp :
+    ∀ n input : ℕ, input < 2 ^ n →
+      ∃ k ≤ n, ∃ q, input = 2 ^ (k + 1) * q + (2 ^ k - 1) := by
+  intro n
+  induction n with
+  | zero =>
+    intro input hi
+    have : input = 0 := by simpa using hi
+    subst this
+    exact ⟨0, le_rfl, 0, by simp⟩
+  | succ n ih =>
+    intro input hi
+    by_cases hp : input % 2 = 0
+    · refine ⟨0, Nat.zero_le _, input / 2, ?_⟩
+      simp; omega
+    · have hdiv : input / 2 < 2 ^ n := by
+        rw [Nat.pow_succ] at hi; omega
+      obtain ⟨k, hk, q, hq⟩ := ih (input / 2) hdiv
+      refine ⟨k + 1, Nat.succ_le_succ hk, q, ?_⟩
+      have hpos : 1 ≤ 2 ^ k := Nat.one_le_pow k 2 (by decide)
+      have hpow1 : 2 ^ (k + 1 + 1) * q = 2 * (2 ^ (k + 1) * q) := by ring
+      have hpow0 : 2 ^ (k + 1) = 2 * 2 ^ k := by ring
       omega
 
-lemma bound_all_rules {rule n input k : ℕ} (hr : rule < 4096) (hn : 0 < n) (hf : fits n input)
-    (hrun : Runs rule ⟨false, [], input⟩ k none) : k ≤ bound n := by
-  have hcov := all_4096_covered rule hr
-  simp only [hasCert, Bool.or_eq_true] at hcov
-  rcases hcov with ((((hsym | hsp) | hN) | h32) | h144) | h624
-  · exact bound_of_isSymbolic hn hf hsym hrun
-  · exact bound_of_isSpecial19 hsp hn hf hrun
-  · cases hx : bstNever32.find Prod.fst rule with
-    | none => simp [hx] at hN
-    | some x =>
-      obtain ⟨hchk, hkey⟩ := BST.find_all ok_bstNever32 hx
-      rcases x with ⟨r, m0, m1⟩
-      dsimp only at hkey; subst hkey
-      exact False.elim (checkNever32_sound hchk hrun)
-  · cases hx : bstPot32.find Prod.fst rule with
-    | none => simp [hx] at h32
-    | some x =>
-      obtain ⟨hchk, hkey⟩ := BST.find_all ok_bstPot32 hx
-      rcases x with ⟨r, ok5, ws, c0, c1⟩
-      dsimp only at hkey; subst hkey
-      exact checkPot32_sound hchk hn hf hrun
-  · cases hx : bstPot144.find Prod.fst rule with
-    | none => simp [hx] at h144
-    | some x =>
-      obtain ⟨hchk, hkey⟩ := BST.find_all ok_bstPot144 hx
-      rcases x with ⟨r, ok5, ws, t⟩
-      dsimp only at hkey; subst hkey
-      exact checkPot144_sound hchk hn hf hrun
-  · cases hx : bstPot624.find Prod.fst rule with
-    | none => simp [hx] at h624
-    | some x =>
-      obtain ⟨hchk, hkey⟩ := BST.find_all ok_bstPot624 hx
-      rcases x with ⟨r, ok5, ws, t⟩
-      dsimp only at hkey; subst hkey
-      exact checkPot624_sound hchk hn hf hrun
+lemma subRun_1351 :
+    ∀ k q : ℕ, SubRun 1351 false (2 ^ (k + 1) * q + (2 ^ k - 1)) (2 ^ (k + 2) - 3) true
+      (2 ^ (k + 1) * q + (2 ^ k - 1)) := by
+  intro k
+  induction k with
+  | zero =>
+    intro q
+    have hev : (2 ^ 1 * q + (2 ^ 0 - 1)) % 2 = 0 := by simp
+    have hd : decodeStep 1351 false ((2 ^ 1 * q + (2 ^ 0 - 1)) % 2) = (true, false, true) := by
+      rw [hev]; decide
+    have hout := subRun_out hd
+    have hval : 2 * ((2 ^ 1 * q + (2 ^ 0 - 1)) / 2) + false.toNat = 2 ^ 1 * q + (2 ^ 0 - 1) := by
+      simp
+    rw [hval] at hout
+    simpa using hout
+  | succ k ih =>
+    intro q
+    set x := 2 ^ (k + 1) * q + (2 ^ k - 1)
+    have hpos : 1 ≤ 2 ^ k := Nat.one_le_pow k 2 (by decide)
+    have hx_eq : 2 ^ (k + 2) * q + (2 ^ (k + 1) - 1) = 2 * x + 1 := by
+      dsimp [x]
+      have p1 : 2 ^ (k + 2) * q = 2 * (2 ^ (k + 1) * q) := by ring
+      have p2 : 2 ^ (k + 1) = 2 * 2 ^ k := by ring
+      omega
+    rw [hx_eq]
+    have hd1 : decodeStep 1351 false ((2 * x + 1) % 2) = (false, true, false) := by
+      have : (2 * x + 1) % 2 = 1 := by omega
+      rw [this]; decide
+    have hd2 : decodeStep 1351 true ((2 * x + 1) % 2) = (false, false, false) := by
+      have : (2 * x + 1) % 2 = 1 := by omega
+      rw [this]; decide
+    have hd3 : decodeStep 1351 true ((2 * x) % 2) = (true, true, true) := by
+      have : (2 * x) % 2 = 0 := by omega
+      rw [this]; decide
+    have hdiv1 : (2 * x + 1) / 2 = x := by omega
+    have hdiv0 : (2 * x) / 2 = x := by omega
+    have hs3 : SubRun 1351 true (2 * x) 1 true (2 * x + 1) := by
+      simpa [hdiv0] using subRun_out hd3
+    have hs2 : SubRun 1351 true (2 * x + 1) (1 + (2 ^ (k + 2) - 3) + 1) true (2 * x + 1) :=
+      subRun_in hd2 (by simpa [hdiv1] using ih q) (by simpa using hs3)
+    have hs1 := subRun_in hd1 (by simpa [hdiv1] using ih q) (by simpa using hs2)
+    have htime : 1 + (2 ^ (k + 2) - 3) + (1 + (2 ^ (k + 2) - 3) + 1) = 2 ^ (k + 3) - 3 := by
+      have hp4 : 4 ≤ 2 ^ (k + 2) := by
+        have : 2 ^ 2 ≤ 2 ^ (k + 2) := Nat.pow_le_pow_right (by decide) (by omega)
+        simpa using this
+      have p3 : 2 ^ (k + 3) = 2 * 2 ^ (k + 2) := by ring
+      omega
+    rw [htime] at hs1
+    exact hs1
+
+lemma subRun_378 :
+    ∀ k q : ℕ, SubRun 378 false (2 ^ (k + 1) * q + (2 ^ k - 1)) (2 ^ (k + 2) - 3) true
+      (2 ^ (k + 1) * q + (2 ^ k - 1)) := by
+  intro k
+  induction k with
+  | zero =>
+    intro q
+    have hev : (2 ^ 1 * q + (2 ^ 0 - 1)) % 2 = 0 := by simp
+    have hd : decodeStep 378 false ((2 ^ 1 * q + (2 ^ 0 - 1)) % 2) = (true, false, true) := by
+      rw [hev]; decide
+    have hout := subRun_out hd
+    have hval : 2 * ((2 ^ 1 * q + (2 ^ 0 - 1)) / 2) + false.toNat = 2 ^ 1 * q + (2 ^ 0 - 1) := by
+      simp
+    rw [hval] at hout
+    simpa using hout
+  | succ k ih =>
+    intro q
+    set x := 2 ^ (k + 1) * q + (2 ^ k - 1)
+    have hpos : 1 ≤ 2 ^ k := Nat.one_le_pow k 2 (by decide)
+    have hx_eq : 2 ^ (k + 2) * q + (2 ^ (k + 1) - 1) = 2 * x + 1 := by
+      dsimp [x]
+      have p1 : 2 ^ (k + 2) * q = 2 * (2 ^ (k + 1) * q) := by ring
+      have p2 : 2 ^ (k + 1) = 2 * 2 ^ k := by ring
+      omega
+    rw [hx_eq]
+    have hd1 : decodeStep 378 false ((2 * x + 1) % 2) = (false, false, false) := by
+      have : (2 * x + 1) % 2 = 1 := by omega
+      rw [this]; decide
+    have hd2 : decodeStep 378 true ((2 * x) % 2) = (false, true, false) := by
+      have : (2 * x) % 2 = 0 := by omega
+      rw [this]; decide
+    have hd3 : decodeStep 378 true ((2 * x + 1) % 2) = (true, true, true) := by
+      have : (2 * x + 1) % 2 = 1 := by omega
+      rw [this]; decide
+    have hdiv1 : (2 * x + 1) / 2 = x := by omega
+    have hdiv0 : (2 * x) / 2 = x := by omega
+    have hs3 : SubRun 378 true (2 * x + 1) 1 true (2 * x + 1) := by
+      simpa [hdiv1] using subRun_out hd3
+    have hs2 : SubRun 378 true (2 * x) (1 + (2 ^ (k + 2) - 3) + 1) true (2 * x + 1) :=
+      subRun_in hd2 (by simpa [hdiv0] using ih q) (by simpa using hs3)
+    have hs1 := subRun_in hd1 (by simpa [hdiv1] using ih q) (by simpa using hs2)
+    have htime : 1 + (2 ^ (k + 2) - 3) + (1 + (2 ^ (k + 2) - 3) + 1) = 2 ^ (k + 3) - 3 := by
+      have hp4 : 4 ≤ 2 ^ (k + 2) := by
+        have : 2 ^ 2 ≤ 2 ^ (k + 2) := Nat.pow_le_pow_right (by decide) (by omega)
+        simpa using this
+      have p3 : 2 ^ (k + 3) = 2 * 2 ^ (k + 2) := by ring
+      omega
+    rw [htime] at hs1
+    exact hs1
+
+lemma allOnesWorst_378 (n : ℕ) : allOnesWorst 378 n (2 ^ (n + 2) - 3) := by
+  refine ⟨?_, ?_⟩
+  · simpa using (subRun_378 n 0) []
+  · intro input hfits k hrun
+    obtain ⟨t, ht, q, rfl⟩ := trailing_ones_decomp n input hfits.2
+    have hexact := (subRun_378 t q) []
+    have hk := runs_det hrun hexact
+    subst hk
+    have hp : 2 ^ (t + 2) ≤ 2 ^ (n + 2) := Nat.pow_le_pow_right (by decide) (by omega)
+    omega
+
+lemma allOnesWorst_1351 (n : ℕ) : allOnesWorst 1351 n (2 ^ (n + 2) - 3) := by
+  refine ⟨?_, ?_⟩
+  · simpa using (subRun_1351 n 0) []
+  · intro input hfits k hrun
+    obtain ⟨t, ht, q, rfl⟩ := trailing_ones_decomp n input hfits.2
+    have hexact := (subRun_1351 t q) []
+    have hk := runs_det hrun hexact
+    subst hk
+    have hp : 2 ^ (t + 2) ≤ 2 ^ (n + 2) := Nat.pow_le_pow_right (by decide) (by omega)
+    omega
+
+lemma subRun_1447_B :
+    ∀ k q : ℕ, SubRun 1447 true (2 ^ (k + 1) * q + (2 ^ k - 1)) (2 * k + 1) true
+      (2 ^ (k + 1) * q + (2 ^ (k + 1) - 1)) := by
+  intro k
+  induction k with
+  | zero =>
+    intro q
+    have hev : (2 ^ 1 * q + (2 ^ 0 - 1)) % 2 = 0 := by simp
+    have hd : decodeStep 1447 true ((2 ^ 1 * q + (2 ^ 0 - 1)) % 2) = (true, true, true) := by
+      rw [hev]; decide
+    simpa using subRun_out hd
+  | succ k ih =>
+    intro q
+    set x := 2 ^ (k + 1) * q + (2 ^ k - 1)
+    set y := 2 ^ (k + 1) * q + (2 ^ (k + 1) - 1)
+    have hpos : 1 ≤ 2 ^ k := Nat.one_le_pow k 2 (by decide)
+    have hx_eq : 2 ^ (k + 2) * q + (2 ^ (k + 1) - 1) = 2 * x + 1 := by
+      dsimp [x]
+      have p1 : 2 ^ (k + 2) * q = 2 * (2 ^ (k + 1) * q) := by ring
+      have p2 : 2 ^ (k + 1) = 2 * 2 ^ k := by ring
+      omega
+    have hy_eq : 2 ^ (k + 2) * q + (2 ^ (k + 2) - 1) = 2 * y + 1 := by
+      dsimp [y]
+      have p1 : 2 ^ (k + 2) * q = 2 * (2 ^ (k + 1) * q) := by ring
+      have p2 : 2 ^ (k + 2) = 2 * 2 ^ (k + 1) := by ring
+      omega
+    rw [hx_eq, hy_eq]
+    have hd1 : decodeStep 1447 true ((2 * x + 1) % 2) = (true, false, false) := by
+      have : (2 * x + 1) % 2 = 1 := by omega
+      rw [this]; decide
+    have hd2 : decodeStep 1447 true ((2 * y) % 2) = (true, true, true) := by
+      have : (2 * y) % 2 = 0 := by omega
+      rw [this]; decide
+    have hdiv1 : (2 * x + 1) / 2 = x := by omega
+    have hdiv0 : (2 * y) / 2 = y := by omega
+    have hs2 : SubRun 1447 true (2 * y) 1 true (2 * y + 1) := by
+      simpa [hdiv0] using subRun_out hd2
+    have hs1 := subRun_in hd1 (by simpa [hdiv1] using ih q) (by simpa using hs2)
+    have htime : 1 + (2 * k + 1) + 1 = 2 * (k + 1) + 1 := by omega
+    rw [htime] at hs1
+    exact hs1
+
+lemma subRun_1447_B_ub {m h : ℕ} (hh : h < 2 ^ m) :
+    ∃ t ≤ 2 * m + 1, ∃ eh < 2 ^ (m + 1), SubRun 1447 true h t true eh := by
+  obtain ⟨k, hk, q, rfl⟩ := trailing_ones_decomp m h hh
+  refine ⟨2 * k + 1, by omega, 2 ^ (k + 1) * q + (2 ^ (k + 1) - 1), ?_, subRun_1447_B k q⟩
+  have hpos1 : 1 ≤ 2 ^ (k + 1) := Nat.one_le_pow (k + 1) 2 (by decide)
+  by_cases hkm : k = m
+  · subst hkm
+    have hq0 : q = 0 := by
+      by_contra hne
+      have hge1 : 1 ≤ q := by omega
+      have hmul : 2 ^ (k + 1) * 1 ≤ 2 ^ (k + 1) * q := Nat.mul_le_mul_left _ hge1
+      have hp2 : 2 ^ (k + 1) = 2 * 2 ^ k := by ring
+      omega
+    subst hq0
+    omega
+  · have hlt : k + 1 ≤ m := by omega
+    obtain ⟨r, hr⟩ := Nat.pow_dvd_pow 2 hlt
+    have hqr : q < r := by
+      by_contra hge
+      push_neg at hge
+      have hmul : 2 ^ (k + 1) * r ≤ 2 ^ (k + 1) * q := Nat.mul_le_mul_left _ hge
+      omega
+    have hq1 : 2 ^ (k + 1) * (q + 1) ≤ 2 ^ (k + 1) * r := Nat.mul_le_mul_left _ hqr
+    have hexp : 2 ^ (k + 1) * (q + 1) = 2 ^ (k + 1) * q + 2 ^ (k + 1) := by ring
+    have hm2 : 2 ^ m < 2 ^ (m + 1) := by rw [Nat.pow_succ]; omega
+    omega
+
+lemma subRun_1447_A_ones :
+    ∀ n : ℕ, SubRun 1447 false (2 ^ n - 1) (2 * (n + 2) ^ 2 - 1) true (2 ^ (2 * n + 3) - 1) := by
+  intro n
+  induction n with
+  | zero =>
+    have hd1 : decodeStep 1447 false (0 % 2) = (true, true, false) := by decide
+    have hb1 := subRun_1447_B 0 0
+    have hb2 := subRun_1447_B 2 0
+    have hs := subRun_in hd1 (by simpa using hb1) (by simpa using hb2)
+    simpa using hs
+  | succ n ih =>
+    set x := 2 ^ n - 1
+    have hpos : 1 ≤ 2 ^ n := Nat.one_le_pow n 2 (by decide)
+    have hx_eq : 2 ^ (n + 1) - 1 = 2 * x + 1 := by
+      dsimp [x]; rw [Nat.pow_succ]; omega
+    rw [hx_eq]
+    have hd1 : decodeStep 1447 false ((2 * x + 1) % 2) = (false, true, false) := by
+      have : (2 * x + 1) % 2 = 1 := by omega
+      rw [this]; decide
+    have hdiv : (2 * x + 1) / 2 = x := by omega
+    have hy_eq : 2 * (2 ^ (2 * n + 3) - 1) + 1 = 2 ^ (2 * n + 4) - 1 := by
+      have hp : 1 ≤ 2 ^ (2 * n + 3) := Nat.one_le_pow _ 2 (by decide)
+      have p1 : 2 ^ (2 * n + 4) = 2 * 2 ^ (2 * n + 3) := by ring
+      omega
+    have hb := subRun_1447_B (2 * n + 4) 0
+    have hz_eq : 2 * (n + 1) + 3 = 2 * n + 5 := by omega
+    rw [hz_eq]
+    have hs := subRun_in hd1 (by simpa [hdiv] using ih) (by simpa [hy_eq] using hb)
+    have htime : 1 + (2 * (n + 2) ^ 2 - 1) + (2 * (2 * n + 4) + 1) = 2 * (n + 1 + 2) ^ 2 - 1 := by
+      have hge1 : 1 ≤ 2 * (n + 2) ^ 2 := by nlinarith
+      have hpoly : 2 * (n + 2) ^ 2 + (2 * (2 * n + 4) + 1) + 1 = 2 * (n + 1 + 2) ^ 2 := by ring
+      omega
+    rw [htime] at hs
+    exact hs
+
+lemma subRun_1447_A_ub :
+    ∀ n h : ℕ, h < 2 ^ n →
+      ∃ t ≤ 2 * (n + 2) ^ 2 - 1, ∃ eh < 2 ^ (2 * n + 3), SubRun 1447 false h t true eh := by
+  intro n
+  induction n with
+  | zero =>
+    intro h hh
+    have : h = 0 := by simpa using hh
+    subst this
+    exact ⟨7, by decide, 7, by decide, by simpa using subRun_1447_A_ones 0⟩
+  | succ n ih =>
+    intro h hh
+    have hdiv : h / 2 < 2 ^ n := by rw [Nat.pow_succ] at hh; omega
+    by_cases hp : h % 2 = 0
+    · have hd1 : decodeStep 1447 false (h % 2) = (true, true, false) := by
+        rw [hp]; decide
+      obtain ⟨t₁, ht₁, eh₁, heh₁, hs₁⟩ := subRun_1447_B_ub hdiv
+      have heh1_2 : 2 * eh₁ + 1 < 2 ^ (n + 2) := by
+        have p1 : 2 ^ (n + 2) = 2 * 2 ^ (n + 1) := by ring
+        omega
+      obtain ⟨t₂, ht₂, eh₂, heh₂, hs₂⟩ := subRun_1447_B_ub heh1_2
+      have heh2_lt : eh₂ < 2 ^ (2 * (n + 1) + 3) := by
+        have hle : n + 3 ≤ 2 * (n + 1) + 3 := by omega
+        exact lt_of_lt_of_le heh₂ (Nat.pow_le_pow_right (by decide) hle)
+      refine ⟨1 + t₁ + t₂, ?_, eh₂, heh2_lt, subRun_in hd1 hs₁ (by simpa using hs₂)⟩
+      have hpoly : 1 + (2 * n + 1) + (2 * (n + 2) + 1) + 1 ≤ 2 * (n + 1 + 2) ^ 2 := by nlinarith
+      omega
+    · have hodd : h % 2 = 1 := by omega
+      have hd1 : decodeStep 1447 false (h % 2) = (false, true, false) := by
+        rw [hodd]; decide
+      obtain ⟨t₁, ht₁, eh₁, heh₁, hs₁⟩ := ih (h / 2) hdiv
+      have heh1_2 : 2 * eh₁ + 1 < 2 ^ (2 * n + 4) := by
+        have p1 : 2 ^ (2 * n + 4) = 2 * 2 ^ (2 * n + 3) := by ring
+        omega
+      obtain ⟨t₂, ht₂, eh₂, heh₂, hs₂⟩ := subRun_1447_B_ub heh1_2
+      have hz_eq : 2 * (n + 1) + 3 = 2 * n + 5 := by omega
+      rw [hz_eq]
+      refine ⟨1 + t₁ + t₂, ?_, eh₂, heh₂, subRun_in hd1 hs₁ (by simpa using hs₂)⟩
+      have hge1 : 1 ≤ 2 * (n + 2) ^ 2 := by nlinarith
+      have hpoly : 2 * (n + 2) ^ 2 + (2 * (2 * n + 4) + 1) + 1 = 2 * (n + 1 + 2) ^ 2 := by ring
+      omega
+
+lemma allOnesWorst_1447 (n : ℕ) : allOnesWorst 1447 n (2 * (n + 2) ^ 2 - 1) := by
+  refine ⟨?_, ?_⟩
+  · exact (subRun_1447_A_ones n) []
+  · intro input hfits k hrun
+    obtain ⟨t, ht, eh, _, hsub⟩ := subRun_1447_A_ub n input hfits.2
+    have hk := runs_det hrun (hsub [])
+    omega
+
+end V11A393317
+
+
+namespace V11R8Test
+
+open OMA.S_oeis_a393317
+open V11SoundTest
+
+def keyIdx8 (s : Bool) (r8 : ℕ) : ℕ := (if s then 8 else 0) + r8
+
+lemma keyIdx8_false (r8 : ℕ) : keyIdx8 false r8 = r8 := Nat.zero_add r8
+
+lemma keyIdx8_lt {s : Bool} {r8 : ℕ} (hr : r8 < 8) : keyIdx8 s r8 < 16 := by
+  interval_cases r8 <;> cases s <;> decide
+
+lemma keyIdx8_s {s : Bool} {r8 : ℕ} (hr : r8 < 8) : Nat.ble 8 (keyIdx8 s r8) = s := by
+  interval_cases r8 <;> cases s <;> decide
+
+lemma keyIdx8_r8 {s : Bool} {r8 : ℕ} (hr : r8 < 8) : Nat.land (keyIdx8 s r8) 7 = r8 := by
+  interval_cases r8 <;> cases s <;> decide
+
+structure Arr16 (α : Type) where
+  (e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11 e12 e13 e14 e15 : α)
+
+def Arr16.get {α : Type} (a : Arr16 α) : ℕ → α
+  | 0 => a.e0 | 1 => a.e1 | 2 => a.e2 | 3 => a.e3
+  | 4 => a.e4 | 5 => a.e5 | 6 => a.e6 | 7 => a.e7
+  | 8 => a.e8 | 9 => a.e9 | 10 => a.e10 | 11 => a.e11
+  | 12 => a.e12 | 13 => a.e13 | 14 => a.e14 | _ => a.e15
+
+def buildArr16 {α : Type} (f : ℕ → α) : Arr16 α :=
+  ⟨f 0, f 1, f 2, f 3, f 4, f 5, f 6, f 7, f 8, f 9, f 10, f 11, f 12, f 13, f 14, f 15⟩
+
+lemma buildArr16_get {α : Type} (f : ℕ → α) {k : ℕ} (hk : k < 16) :
+    (buildArr16 f).get k = f k := by
+  interval_cases k <;> rfl
+
+lemma testBit_u16 (r1 k eo : ℕ) (heo : eo < 16) :
+    Nat.testBit (Nat.land (Nat.shiftRight r1 (16 * k)) 0xffff) eo =
+      Nat.testBit r1 (16 * k + eo) := by
+  change Nat.testBit ((r1 >>> (16 * k)) &&& 0xffff) eo = Nat.testBit r1 (16 * k + eo)
+  rw [Nat.testBit_and, Nat.testBit_shiftRight]
+  have hff : Nat.testBit 0xffff eo = true := by interval_cases eo <;> decide
+  rw [hff, Bool.and_true]
+
+lemma low8_all_true {m : ℕ} (hm : Nat.beq (Nat.land m 0xff) 0xff = true) {r8 : ℕ} (hr : r8 < 8) :
+    Nat.testBit m r8 = true := by
+  have heq : m &&& 0xff = 0xff := Nat.eq_of_beq_eq_true hm
+  have ht : Nat.testBit (m &&& 0xff) r8 = Nat.testBit 0xff r8 := congrArg (fun x => Nat.testBit x r8) heq
+  rw [Nat.testBit_and] at ht
+  have hf : Nat.testBit 0xff r8 = true := by interval_cases r8 <;> decide
+  rw [hf] at ht
+  cases hm_b : Nat.testBit m r8 <;> simp_all
+
+lemma eh1_step_decomp8 (eh1 : ℕ) (w : Bool) :
+    2 * eh1 + w.toNat =
+      8 * (2 * (Nat.shiftRight eh1 3) + Nat.land (Nat.shiftRight eh1 2) 1) +
+      (2 * (Nat.land eh1 3) + w.toNat) ∧
+    2 * (Nat.land eh1 3) + w.toNat < 8 := by
+  rw [shiftRight_3, shiftRight_2, land_eq_mod_2, land_eq_mod_4]
+  have bw : w.toNat ≤ 1 := by cases w <;> decide
+  omega
+
+lemma h8_mod2 (q r8 : ℕ) : Nat.testBit (8 * q + r8) 0 = Nat.testBit r8 0 := by
+  rw [testBit_zero_eq, testBit_zero_eq]
+  have : (8 * q + r8) % 2 = r8 % 2 := by omega
+  rw [this]
+
+lemma h8_div2 (q r8 : ℕ) : (8 * q + r8) / 2 = 4 * q + Nat.shiftRight r8 1 := by
+  rw [shiftRight_1]; omega
+
+lemma r8_lin_le_exp : ∀ j : ℕ, 20 * (j + 2) + 60 + 3 ≤ 2 ^ (j + 7) := by
+  intro j
+  induction j with
+  | zero => decide
+  | succ j ih =>
+    rw [show j + 1 + 7 = (j + 7) + 1 by omega, Nat.pow_succ]; omega
+
+def decodeR8One (sw : ℕ) : ℕ × ℕ × ℕ × ℕ :=
+  (Nat.land sw 0xf,
+   Nat.land (Nat.shiftRight sw 4) 0x3f,
+   Nat.land (Nat.shiftRight sw 10) 0x3f,
+   Nat.land (Nat.shiftRight sw 16) 0xff)
+
+def unpackR8All (cert : ℕ) : Arr16 (ℕ × ℕ × ℕ × ℕ) :=
+  let c0 := Nat.shiftRight cert 304
+  buildArr16 fun k => decodeR8One (Nat.land (Nat.shiftRight c0 (24 * k)) 0xffffff)
+
+def Wlin8Val (sl : Arr16 (ℕ × ℕ × ℕ × ℕ)) (k m : ℕ) : ℕ :=
+  let (a, b, _, _) := sl.get k; a * m + b
+
+def Tlin8Val (sl : Arr16 (ℕ × ℕ × ℕ × ℕ)) (k m : ℕ) : ℕ :=
+  let (_, _, q, u) := sl.get k; q * m + u
+
+def checkAct0R8 (rule halt0 act0 act1 r1 : ℕ) (ev0 : Arr16 (Option (ℕ × Bool × ℕ))) : Bool :=
+  allRange 16 fun k =>
+    if !(Nat.testBit act0 k) then true
+    else
+      let s := Nat.ble 8 k
+      let r8 := Nat.land k 7
+      if Nat.testBit halt0 k then
+        match ev0.get k with | some _ => true | none => false
+      else
+        let (ns, w, isOut) := decodeStepFast rule s (Nat.testBit r8 0)
+        if isOut then false
+        else
+          let kSub := keyIdx8 ns (Nat.shiftRight r8 1)
+          Nat.testBit act0 kSub &&
+          (if !(Nat.testBit halt0 kSub) then true
+           else
+             match ev0.get kSub with
+             | none => false
+             | some (_, es1, eh1) =>
+               let q2 := 2 * (Nat.shiftRight eh1 3) + Nat.land (Nat.shiftRight eh1 2) 1
+               let r8_2 := 2 * (Nat.land eh1 3) + w.toNat
+               let k2 := keyIdx8 es1 r8_2
+               if Nat.beq q2 0 then Nat.testBit act0 k2 && !(Nat.testBit halt0 k2)
+               else Nat.testBit act1 k2 && Nat.beq (Nat.land (Nat.shiftRight r1 (16 * k2)) 0xffff) 0)
+
+def r1Mask256 : ℕ := Nat.shiftLeft 1 256 - 1
+
+def checkR8Lin (rule cert : ℕ) : Bool :=
+  let halt0 := Nat.land cert 0xffff
+  let act0 := Nat.land (Nat.shiftRight cert 16) 0xffff
+  let act1 := Nat.land (Nat.shiftRight cert 32) 0xffff
+  let r1 := Nat.land (Nat.shiftRight cert 48) r1Mask256
+  let sl := unpackR8All cert
+  let ev0 := buildArr16 fun k =>
+    if Nat.testBit act0 k && Nat.testBit halt0 k then evalSubFuel 34 rule (Nat.ble 8 k) (Nat.land k 7)
+    else none
+  let W (k m : ℕ) : ℕ := let (a, b, _, _) := sl.get k; a * m + b
+  let T (k m : ℕ) : ℕ := let (_, _, q, u) := sl.get k; q * m + u
+  Nat.beq (Nat.land act0 0xff) 0xff && Nat.beq (Nat.land act1 0xff) 0xff &&
+  checkAct0R8 rule halt0 act0 act1 r1 ev0 &&
+  (allRange 16 fun k =>
+    if !(Nat.testBit act1 k) then true
+    else
+      let s := Nat.ble 8 k
+      let r8 := Nat.land k 7
+      let (ak, bk, qk, uk) := sl.get k
+      let (ns, w, isOut) := decodeStepFast rule s (Nat.testBit r8 0)
+      let rkMask := Nat.land (Nat.shiftRight r1 (16 * k)) 0xffff
+      if isOut then
+        let eo := keyIdx8 ns (2 * (Nat.shiftRight r8 1) + w.toNat)
+        Nat.testBit rkMask eo && Nat.ble 1 ak && Nat.ble 1 (qk + uk)
+      else
+        (allRange 2 fun bit =>
+          let r8Sub := 4 * bit + Nat.shiftRight r8 1
+          let k1 := keyIdx8 ns r8Sub
+          Nat.testBit act0 k1 &&
+          (if !(Nat.testBit halt0 k1) then true
+           else
+             match ev0.get k1 with
+             | none => false
+             | some (t1, es1, eh1) =>
+               let q2 := 2 * (Nat.shiftRight eh1 3) + Nat.land (Nat.shiftRight eh1 2) 1
+               let r8_2 := 2 * (Nat.land eh1 3) + w.toNat
+               let k2 := keyIdx8 es1 r8_2
+               if Nat.beq q2 0 then
+                 Nat.testBit act0 k2 &&
+                 (if !(Nat.testBit halt0 k2) then true
+                  else
+                    match ev0.get k2 with
+                    | none => false
+                    | some (t2, es2, eh2) =>
+                      let eo := keyIdx8 es2 (Nat.land eh2 7)
+                      Nat.testBit rkMask eo && Nat.ble (Nat.shiftRight eh2 3 + 1) (Nat.shiftLeft 1 (W k 1)) && Nat.ble (1 + t1 + t2) (T k 1))
+               else
+                 let m2 := bitlen (Nat.shiftRight eh1 3) + 1
+                 let rk2Mask := Nat.land (Nat.shiftRight r1 (16 * k2)) 0xffff
+                 Nat.ble (q2 + 1) (Nat.shiftLeft 1 m2) && Nat.testBit act1 k2 &&
+                 (if Nat.beq rk2Mask 0 then true
+                  else Nat.beq (Nat.land rk2Mask rkMask) rk2Mask && Nat.ble (W k2 m2) (W k 1) && Nat.ble (1 + t1 + T k2 m2) (T k 1)))) &&
+        (allRange 2 fun bit =>
+          let r8Sub := 4 * bit + Nat.shiftRight r8 1
+          let k1 := keyIdx8 ns r8Sub
+          let (a1, b1, q1, u1) := sl.get k1
+          let rk1Mask := Nat.land (Nat.shiftRight r1 (16 * k1)) 0xffff
+          Nat.testBit act1 k1 &&
+          (allRange 16 fun eo1 =>
+            if !(Nat.testBit rk1Mask eo1) then true
+            else
+              let es1 := Nat.ble 8 eo1
+              let ep8_1 := Nat.land eo1 7
+              let r8_2 := 2 * (Nat.land ep8_1 3) + w.toNat
+              let k2 := keyIdx8 es1 r8_2
+              let rk2Mask := Nat.land (Nat.shiftRight r1 (16 * k2)) 0xffff
+              Nat.testBit act1 k2 &&
+              (if Nat.beq rk2Mask 0 then true
+               else
+                 let (a2, b2, q2c, u2) := sl.get k2
+                 let c0 := a1 + b1 + 1
+                 Nat.beq (Nat.land rk2Mask rkMask) rk2Mask &&
+                 Nat.ble (a2 * a1) ak &&
+                 Nat.ble (a2 * c0 + b2) (2 * ak + bk) &&
+                 Nat.ble (q1 + q2c * a1) qk &&
+                 Nat.ble (1 + (q1 + u1) + (q2c * c0 + u2)) (2 * qk + uk))))) &&
+  (allRange 2 fun r8 =>
+    if !(Nat.testBit halt0 r8) then true
+    else match ev0.get r8 with | some (t0, _, _) => Nat.ble t0 17 | none => false) &&
+  (allRange 4 fun r8 =>
+    if !(Nat.testBit halt0 r8) then true
+    else match ev0.get r8 with | some (t0, _, _) => Nat.ble t0 31 | none => false) &&
+  (allRange 8 fun r8 =>
+    (if !(Nat.testBit halt0 r8) then true
+     else match ev0.get r8 with | some (t0, _, _) => Nat.ble t0 49 | none => false) &&
+    (if Nat.beq (Nat.land (Nat.shiftRight r1 (16 * r8)) 0xffff) 0 then true
+     else
+       let (_, _, qk, uk) := sl.get r8
+       Nat.ble (T r8 1) 71 && Nat.ble qk 20 && Nat.ble uk 60))
+
+lemma checkR8Lin_inv {rule cert : ℕ} (hchk : checkR8Lin rule cert = true) :
+    let halt0 := Nat.land cert 0xffff
+    let act0 := Nat.land (Nat.shiftRight cert 16) 0xffff
+    let act1 := Nat.land (Nat.shiftRight cert 32) 0xffff
+    let r1 := Nat.land (Nat.shiftRight cert 48) r1Mask256
+    let sl := unpackR8All cert
+    ∀ kSteps : ℕ, ∀ m : ℕ, ∀ s : Bool, ∀ q r8 : ℕ, r8 < 8 → q < 2 ^ m →
+      ∀ es : Bool, ∀ eh : ℕ, SubRun rule s (8 * q + r8) kSteps es eh →
+        (m = 0 → Nat.testBit act0 (keyIdx8 s r8) = true →
+          Nat.testBit halt0 (keyIdx8 s r8) = true ∧
+          evalSubFuel 34 rule s r8 = some (kSteps, es, eh)) ∧
+        (1 ≤ m → Nat.testBit act1 (keyIdx8 s r8) = true →
+          Nat.testBit r1 (16 * keyIdx8 s r8 + keyIdx8 es (eh % 8)) = true ∧
+          eh / 8 < 2 ^ Wlin8Val sl (keyIdx8 s r8) m ∧
+          kSteps ≤ Tlin8Val sl (keyIdx8 s r8) m) := by
+  unfold checkR8Lin at hchk
+  dsimp only [] at hchk ⊢
+  set halt0 := Nat.land cert 0xffff
+  set act0 := Nat.land (Nat.shiftRight cert 16) 0xffff
+  set act1 := Nat.land (Nat.shiftRight cert 32) 0xffff
+  set r1 := Nat.land (Nat.shiftRight cert 48) r1Mask256
+  set sl := unpackR8All cert
+  set ev0 := buildArr16 fun k =>
+    if Nat.testBit act0 k && Nat.testBit halt0 k then evalSubFuel 34 rule (Nat.ble 8 k) (Nat.land k 7)
+    else none
+  set W := Wlin8Val sl
+  set T := Tlin8Val sl
+  simp only [Bool.and_eq_true] at hchk
+  rcases hchk with ⟨⟨⟨⟨⟨⟨_, _⟩, h_act0⟩, h_act1⟩, _⟩, _⟩, _⟩
+  rw [checkAct0R8, allRange_iff] at h_act0
+  rw [allRange_iff] at h_act1
+  intro kSteps
+  induction kSteps using Nat.strong_induction_on with
+  | h kSteps ih =>
+    intro m s q r8 hr8 hqm es eh hsub
+    have hk_lt : keyIdx8 s r8 < 16 := keyIdx8_lt hr8
+    have hk_s : Nat.ble 8 (keyIdx8 s r8) = s := keyIdx8_s hr8
+    have hk_r8 : Nat.land (keyIdx8 s r8) 7 = r8 := keyIdx8_r8 hr8
+    have heo_lt : keyIdx8 es (eh % 8) < 16 := keyIdx8_lt (by omega)
+    constructor
+    · intro hm0 hact0_k
+      subst hm0
+      have hq0 : q = 0 := by simpa using hqm
+      subst hq0
+      have hsub0 : SubRun rule s r8 kSteps es eh := by simpa using hsub
+      have hc0 := h_act0 (keyIdx8 s r8) hk_lt
+      rw [hact0_k] at hc0
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hk_s, hk_r8] at hc0
+      cases hh0 : Nat.testBit halt0 (keyIdx8 s r8) with
+      | true =>
+        rw [hh0] at hc0
+        simp only [↓reduceIte] at hc0
+        have hev_eq : ev0.get (keyIdx8 s r8) = evalSubFuel 34 rule s r8 := by
+          rw [buildArr16_get _ hk_lt]; simp [hact0_k, hh0, hk_s, hk_r8]
+        rw [hev_eq] at hc0
+        cases hev : evalSubFuel 34 rule s r8 with
+        | none => rw [hev] at hc0; cases hc0
+        | some val =>
+          rcases val with ⟨t0, es0, eh0⟩
+          obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub0 (evalSubFuel_sound 34 _ _ _ _ _ _ hev)
+          exact ⟨rfl, rfl⟩
+      | false =>
+        rw [hh0] at hc0
+        simp only [Bool.false_eq_true, ↓reduceIte] at hc0
+        have hinv := subRun_invF hsub0
+        rcases hd : decodeStepFast rule s (Nat.testBit r8 0) with ⟨ns, w, isOut⟩
+        rw [hd] at hc0 hinv
+        cases isOut
+        · simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hc0 hinv
+          rcases hc0 with ⟨hact0_sub, hc0_rest⟩
+          obtain ⟨k₁, es₁, eh₁, k₂, rfl, hsub₁, hsub₂⟩ := hinv
+          have hk1_pos := subRun_pos hsub₁
+          have hk2_pos := subRun_pos hsub₂
+          have hr8_div_lt : r8 / 2 < 8 := by omega
+          rw [shiftRight_1] at hact0_sub hc0_rest
+          obtain ⟨hhalt_sub, hev_sub⟩ := (ih k₁ (by omega) 0 ns 0 (r8 / 2) hr8_div_lt (by decide) es₁ eh₁ (by simpa using hsub₁)).1 rfl hact0_sub
+          rw [hhalt_sub] at hc0_rest
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hc0_rest
+          have hev_sub_get : ev0.get (keyIdx8 ns (r8 / 2)) = some (k₁, es₁, eh₁) := by
+            have hlt_sub : keyIdx8 ns (r8 / 2) < 16 := keyIdx8_lt hr8_div_lt
+            rw [buildArr16_get _ hlt_sub]
+            simp [hact0_sub, hhalt_sub, keyIdx8_s hr8_div_lt, keyIdx8_r8 hr8_div_lt, hev_sub]
+          rw [hev_sub_get] at hc0_rest
+          dsimp only [] at hc0_rest
+          obtain ⟨hdecomp2, hr8_2_lt⟩ := eh1_step_decomp8 eh₁ w
+          set q2 := 2 * Nat.shiftRight eh₁ 3 + Nat.land (Nat.shiftRight eh₁ 2) 1
+          set r8_2 := 2 * Nat.land eh₁ 3 + w.toNat
+          rw [hdecomp2] at hsub₂
+          by_cases hq2 : q2 = 0
+          · have hbq2 : Nat.beq q2 0 = true := V11SoundTest.beq_eq_decide q2 0 ▸ decide_eq_true hq2
+            rw [hbq2] at hc0_rest
+            simp only [↓reduceIte, Bool.and_eq_true] at hc0_rest
+            rw [hq2] at hsub₂
+            obtain ⟨hh2, _⟩ := (ih k₂ (by omega) 0 es₁ 0 r8_2 hr8_2_lt (by decide) es eh (by simpa using hsub₂)).1 rfl hc0_rest.1
+            rw [hh2] at hc0_rest; exact absurd hc0_rest.2 (by decide)
+          · have hbq2 : Nat.beq q2 0 = false := by rw [V11SoundTest.beq_eq_decide]; exact decide_eq_false hq2
+            rw [hbq2] at hc0_rest
+            simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hc0_rest
+            have hr1_hit := ((ih k₂ (by omega) (Nat.log2 q2 + 1) es₁ q2 r8_2 hr8_2_lt Nat.lt_log2_self es eh hsub₂).2 (by omega) hc0_rest.1).1
+            have hzero := mask_zero_testBit_false (eo := keyIdx8 es (eh % 8)) hc0_rest.2
+            rw [testBit_u16 _ _ _ heo_lt, hr1_hit] at hzero
+            cases hzero
+        · simp at hc0
+    · intro hm1 hact1_k
+      have hc1 := h_act1 (keyIdx8 s r8) hk_lt
+      rw [hact1_k] at hc1
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hk_s, hk_r8] at hc1
+      rcases hsl_k : sl.get (keyIdx8 s r8) with ⟨ak, bk, qk, uk⟩
+      rw [hsl_k] at hc1
+      dsimp only [] at hc1
+      have hinv := subRun_invF hsub
+      rw [h8_mod2, h8_div2 q r8] at hinv
+      rcases hd : decodeStepFast rule s (Nat.testBit r8 0) with ⟨ns, w, isOut⟩
+      rw [hd] at hc1 hinv
+      cases isOut
+      · simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hc1 hinv
+        rcases hc1 with ⟨hc1_m1, hc1_m2⟩
+        rw [allRange_iff] at hc1_m1 hc1_m2
+        obtain ⟨k₁, es₁, eh₁, k₂, rfl, hsub₁, hsub₂⟩ := hinv
+        have hk1_pos := subRun_pos hsub₁
+        have hk2_pos := subRun_pos hsub₂
+        by_cases hm_eq1 : m = 1
+        · subst hm_eq1
+          have hq_lt2 : q < 2 := by simpa using hqm
+          have hc_bit := hc1_m1 q hq_lt2
+          simp only [Bool.and_eq_true] at hc_bit
+          rcases hc_bit with ⟨hact0_k1, hc_bit_rest⟩
+          set r8Sub := 4 * q + Nat.shiftRight r8 1
+          have hr8Sub_lt : r8Sub < 8 := by dsimp only [r8Sub]; rw [shiftRight_1]; omega
+          obtain ⟨hhalt_k1, hev_k1⟩ := (ih k₁ (by omega) 0 ns 0 r8Sub hr8Sub_lt (by decide) es₁ eh₁ (by simpa using hsub₁)).1 rfl hact0_k1
+          rw [hhalt_k1] at hc_bit_rest
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hc_bit_rest
+          have hev_k1_get : ev0.get (keyIdx8 ns r8Sub) = some (k₁, es₁, eh₁) := by
+            have hlt1 : keyIdx8 ns r8Sub < 16 := keyIdx8_lt hr8Sub_lt
+            rw [buildArr16_get _ hlt1]
+            simp [hact0_k1, hhalt_k1, keyIdx8_s hr8Sub_lt, keyIdx8_r8 hr8Sub_lt, hev_k1]
+          rw [hev_k1_get] at hc_bit_rest
+          dsimp only [] at hc_bit_rest
+          obtain ⟨hdecomp2, hr8_2_lt⟩ := eh1_step_decomp8 eh₁ w
+          set q2 := 2 * Nat.shiftRight eh₁ 3 + Nat.land (Nat.shiftRight eh₁ 2) 1
+          set r8_2 := 2 * Nat.land eh₁ 3 + w.toNat
+          rw [hdecomp2] at hsub₂
+          by_cases hq2 : q2 = 0
+          · have hbq2 : Nat.beq q2 0 = true := V11SoundTest.beq_eq_decide q2 0 ▸ decide_eq_true hq2
+            rw [hbq2] at hc_bit_rest
+            simp only [↓reduceIte, Bool.and_eq_true] at hc_bit_rest
+            rw [hq2] at hsub₂
+            obtain ⟨hhalt_k2, hev_k2⟩ := (ih k₂ (by omega) 0 es₁ 0 r8_2 hr8_2_lt (by decide) es eh (by simpa using hsub₂)).1 rfl hc_bit_rest.1
+            have hc2_rest := hc_bit_rest.2
+            rw [hhalt_k2] at hc2_rest
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hc2_rest
+            have hev_k2_get : ev0.get (keyIdx8 es₁ r8_2) = some (k₂, es, eh) := by
+              have hlt2 : keyIdx8 es₁ r8_2 < 16 := keyIdx8_lt hr8_2_lt
+              rw [buildArr16_get _ hlt2]
+              simp [hc_bit_rest.1, hhalt_k2, keyIdx8_s hr8_2_lt, keyIdx8_r8 hr8_2_lt, hev_k2]
+            rw [hev_k2_get] at hc2_rest
+            have hland7 : Nat.land eh 7 = eh % 8 := land_eq_mod_8 eh
+            simp only [Bool.and_eq_true, Nat.ble_eq, shiftRight_3, shiftLeft_1, hland7] at hc2_rest
+            rcases hc2_rest with ⟨⟨hr1_ok, hw_ok⟩, ht_ok⟩
+            rw [testBit_u16 _ _ _ heo_lt] at hr1_ok
+            have hwk1 : W (keyIdx8 s r8) 1 = ak * 1 + bk := by dsimp [W, Wlin8Val]; rw [hsl_k]
+            have htk1 : T (keyIdx8 s r8) 1 = qk * 1 + uk := by dsimp [T, Tlin8Val]; rw [hsl_k]
+            rw [hwk1, htk1]
+            exact ⟨hr1_ok, by omega, by omega⟩
+          · have hbq2 : Nat.beq q2 0 = false := by rw [V11SoundTest.beq_eq_decide]; exact decide_eq_false hq2
+            rw [hbq2] at hc_bit_rest
+            simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Nat.ble_eq, shiftLeft_1] at hc_bit_rest
+            rcases hc_bit_rest with ⟨⟨hq2_lt, hact1_k2⟩, hc2_mask⟩
+            set m2 := bitlen (Nat.shiftRight eh₁ 3) + 1
+            obtain ⟨hr1_2, hw_2, ht_2⟩ := (ih k₂ (by omega) m2 es₁ q2 r8_2 hr8_2_lt (by omega) es eh hsub₂).2 (by omega) hact1_k2
+            set rk2Mask := Nat.land (Nat.shiftRight r1 (16 * keyIdx8 es₁ r8_2)) 0xffff
+            cases hz2 : Nat.beq rk2Mask 0 with
+            | true =>
+              have hfalse := mask_zero_testBit_false (eo := keyIdx8 es (eh % 8)) hz2
+              rw [testBit_u16 _ _ _ heo_lt, hr1_2] at hfalse; cases hfalse
+            | false =>
+              rw [hz2] at hc2_mask
+              simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Nat.ble_eq] at hc2_mask
+              rcases hc2_mask with ⟨⟨hsub_m, hw_le⟩, ht_le⟩
+              have hr1_2_u16 : Nat.testBit rk2Mask (keyIdx8 es (eh % 8)) = true := by
+                rw [testBit_u16 _ _ _ heo_lt]; exact hr1_2
+              have hr1_ok_u16 := mask_subset_testBit hsub_m hr1_2_u16
+              rw [testBit_u16 _ _ _ heo_lt] at hr1_ok_u16
+              have hwk1 : W (keyIdx8 s r8) 1 = ak * 1 + bk := by dsimp [W, Wlin8Val]; rw [hsl_k]
+              have htk1 : T (keyIdx8 s r8) 1 = qk * 1 + uk := by dsimp [T, Tlin8Val]; rw [hsl_k]
+              change W (keyIdx8 es₁ r8_2) m2 ≤ ak * 1 + bk at hw_le
+              change 1 + k₁ + T (keyIdx8 es₁ r8_2) m2 ≤ qk * 1 + uk at ht_le
+              rw [hwk1, htk1]
+              exact ⟨hr1_ok_u16, lt_of_lt_of_le hw_2 (Nat.pow_le_pow_right (by decide) hw_le), by omega⟩
+        · obtain ⟨d_m, rfl⟩ : ∃ d_m, m = d_m + 2 := ⟨m - 2, by omega⟩
+          have hq_div_lt : q / 2 < 2 ^ (d_m + 1) := by
+            rw [show d_m + 2 = (d_m + 1) + 1 by omega, Nat.pow_succ] at hqm; omega
+          have hq_mod_lt : q % 2 < 2 := by omega
+          set r8Sub := 4 * (q % 2) + Nat.shiftRight r8 1
+          have hr8Sub_lt : r8Sub < 8 := by dsimp only [r8Sub]; rw [shiftRight_1]; omega
+          have h1_eq : 4 * q + Nat.shiftRight r8 1 = 8 * (q / 2) + r8Sub := by dsimp only [r8Sub]; omega
+          rw [h1_eq] at hsub₁
+          have hc_bit := hc1_m2 (q % 2) hq_mod_lt
+          simp only [Bool.and_eq_true] at hc_bit
+          rcases hc_bit with ⟨hact1_k1, hc_eo1_all⟩
+          rw [allRange_iff] at hc_eo1_all
+          obtain ⟨hr1_1, hw_1, ht_1⟩ := (ih k₁ (by omega) (d_m + 1) ns (q / 2) r8Sub hr8Sub_lt hq_div_lt es₁ eh₁ hsub₁).2 (by omega) hact1_k1
+          set eo1 := keyIdx8 es₁ (eh₁ % 8)
+          have heo1_lt : eo1 < 16 := keyIdx8_lt (by omega)
+          have hc_eo1 := hc_eo1_all eo1 heo1_lt
+          have hrk1_true : Nat.testBit (Nat.land (Nat.shiftRight r1 (16 * keyIdx8 ns r8Sub)) 0xffff) eo1 = true := by
+            rw [testBit_u16 _ _ _ heo1_lt]; exact hr1_1
+          rw [hrk1_true] at hc_eo1
+          dsimp only [eo1] at hc_eo1
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+            keyIdx8_s (by omega : eh₁ % 8 < 8), keyIdx8_r8 (by omega : eh₁ % 8 < 8), Bool.and_eq_true] at hc_eo1
+          rcases hc_eo1 with ⟨hact1_k2, hc_eo2_rest⟩
+          obtain ⟨hdecomp2, hr8_2_lt⟩ := eh1_step_decomp8 eh₁ w
+          set q2 := 2 * Nat.shiftRight eh₁ 3 + Nat.land (Nat.shiftRight eh₁ 2) 1
+          have hr8_2_eq : 2 * Nat.land (eh₁ % 8) 3 + w.toNat = 2 * Nat.land eh₁ 3 + w.toNat := by
+            rw [land_eq_mod_4, land_eq_mod_4]; omega
+          rw [hr8_2_eq] at hact1_k2 hc_eo2_rest
+          set r8_2 := 2 * Nat.land eh₁ 3 + w.toNat
+          rw [hdecomp2] at hsub₂
+          set w1 := W (keyIdx8 ns r8Sub) (d_m + 1)
+          have hq2_lt : q2 < 2 ^ (w1 + 1) := by
+            dsimp only [q2]; rw [shiftRight_3, shiftRight_2, land_eq_mod_2, Nat.pow_succ]; omega
+          obtain ⟨hr1_2, hw_2, ht_2⟩ := (ih k₂ (by omega) (w1 + 1) es₁ q2 r8_2 hr8_2_lt hq2_lt es eh hsub₂).2 (by omega) hact1_k2
+          set rk2Mask := Nat.land (Nat.shiftRight r1 (16 * keyIdx8 es₁ r8_2)) 0xffff
+          cases hz2 : Nat.beq rk2Mask 0 with
+          | true =>
+            have hfalse := mask_zero_testBit_false (eo := keyIdx8 es (eh % 8)) hz2
+            rw [testBit_u16 _ _ _ heo_lt, hr1_2] at hfalse; cases hfalse
+          | false =>
+            rw [hz2] at hc_eo2_rest
+            simp only [Bool.false_eq_true, ↓reduceIte] at hc_eo2_rest
+            rcases hsl_1 : sl.get (keyIdx8 ns r8Sub) with ⟨a1, b1, q1, u1⟩
+            rcases hsl_2 : sl.get (keyIdx8 es₁ r8_2) with ⟨a2, b2, q2c, u2⟩
+            rw [hsl_1, hsl_2] at hc_eo2_rest
+            dsimp only [] at hc_eo2_rest
+            simp only [Bool.and_eq_true, Nat.ble_eq] at hc_eo2_rest
+            rcases hc_eo2_rest with ⟨⟨⟨⟨hsub_m, hw_sl⟩, hw_cst⟩, ht_q⟩, ht_r⟩
+            have hr1_2_u16 : Nat.testBit rk2Mask (keyIdx8 es (eh % 8)) = true := by
+              rw [testBit_u16 _ _ _ heo_lt]; exact hr1_2
+            have hr1_ok_u16 := mask_subset_testBit hsub_m hr1_2_u16
+            rw [testBit_u16 _ _ _ heo_lt] at hr1_ok_u16
+            have hw1_eq : w1 = a1 * (d_m + 1) + b1 := by dsimp [w1, W, Wlin8Val]; rw [hsl_1]
+            have hw2_eq : W (keyIdx8 es₁ r8_2) (w1 + 1) = a2 * (w1 + 1) + b2 := by dsimp [W, Wlin8Val]; rw [hsl_2]
+            have hwk_eq : W (keyIdx8 s r8) (d_m + 2) = ak * (d_m + 2) + bk := by dsimp [W, Wlin8Val]; rw [hsl_k]
+            have hw_dom : W (keyIdx8 es₁ r8_2) (w1 + 1) ≤ W (keyIdx8 s r8) (d_m + 2) := by
+              rw [hw2_eq, hw1_eq, hwk_eq]
+              have h_wd := Nat.mul_le_mul_right d_m hw_sl
+              have h_wl : a2 * (a1 * (d_m + 1) + b1 + 1) + b2 = (a2 * a1) * d_m + (a2 * (a1 + b1 + 1) + b2) := by ring
+              have h_wr : ak * (d_m + 2) + bk = ak * d_m + (2 * ak + bk) := by ring
+              omega
+            have ht1_eq : T (keyIdx8 ns r8Sub) (d_m + 1) = q1 * (d_m + 1) + u1 := by dsimp [T, Tlin8Val]; rw [hsl_1]
+            have ht2_eq : T (keyIdx8 es₁ r8_2) (w1 + 1) = q2c * (w1 + 1) + u2 := by dsimp [T, Tlin8Val]; rw [hsl_2]
+            have htk_eq : T (keyIdx8 s r8) (d_m + 2) = qk * (d_m + 2) + uk := by dsimp [T, Tlin8Val]; rw [hsl_k]
+            have ht_dom : 1 + k₁ + k₂ ≤ T (keyIdx8 s r8) (d_m + 2) := by
+              rw [ht1_eq] at ht_1; rw [ht2_eq, hw1_eq] at ht_2; rw [htk_eq]
+              have h_td := Nat.mul_le_mul_right d_m ht_q
+              have h_tl : 1 + (q1 * (d_m + 1) + u1) + (q2c * (a1 * (d_m + 1) + b1 + 1) + u2) =
+                  (q1 + q2c * a1) * d_m + (1 + (q1 + u1) + (q2c * (a1 + b1 + 1) + u2)) := by ring
+              have h_tr : qk * (d_m + 2) + uk = qk * d_m + (2 * qk + uk) := by ring
+              omega
+            exact ⟨hr1_ok_u16, lt_of_lt_of_le hw_2 (Nat.pow_le_pow_right (by decide) hw_dom), ht_dom⟩
+      · simp only [↓reduceIte, Bool.and_eq_true, Nat.ble_eq] at hc1 hinv
+        rcases hc1 with ⟨⟨hr1_out, hak⟩, hqu⟩
+        rcases hinv with ⟨rfl, rfl, rfl⟩
+        have bw : w.toNat ≤ 1 := by cases w <;> decide
+        have heh_mod : (2 * (4 * q + Nat.shiftRight r8 1) + w.toNat) % 8 =
+            2 * Nat.shiftRight r8 1 + w.toNat := by rw [shiftRight_1]; omega
+        have heh_div : (2 * (4 * q + Nat.shiftRight r8 1) + w.toNat) / 8 = q := by rw [shiftRight_1]; omega
+        rw [heh_mod, heh_div]
+        have heo_out_lt : keyIdx8 es (2 * Nat.shiftRight r8 1 + w.toNat) < 16 := by
+          apply keyIdx8_lt; rw [shiftRight_1]; omega
+        rw [testBit_u16 _ _ _ heo_out_lt] at hr1_out
+        have hw_le : m ≤ W (keyIdx8 s r8) m := by
+          dsimp [W, Wlin8Val]; rw [hsl_k]; dsimp only []
+          have := Nat.le_mul_of_pos_left m hak; omega
+        have ht_le : 1 ≤ T (keyIdx8 s r8) m := by
+          dsimp [T, Tlin8Val]; rw [hsl_k]; dsimp only []
+          have := Nat.le_mul_of_pos_right qk hm1
+          omega
+        exact ⟨hr1_out, lt_of_lt_of_le hqm (Nat.pow_le_pow_right (by decide) hw_le), ht_le⟩
+
+lemma checkR8Lin_sound {rule cert n input k : ℕ}
+    (hchk : checkR8Lin rule cert = true)
+    (hn : 0 < n) (hinp : input < 2 ^ n)
+    (hrun : Runs rule ⟨false, [], input⟩ k none) :
+    k ≤ (if n < 5 then 2 * (n + 2) ^ 2 - 1 else 2 ^ (n + 2) - 3) := by
+  obtain ⟨es, eh, hsub⟩ := runs_none_to_subRun hrun
+  have hinv := checkR8Lin_inv hchk
+  unfold checkR8Lin at hchk
+  dsimp only [] at hchk hinv
+  set halt0 := Nat.land cert 0xffff
+  set act0 := Nat.land (Nat.shiftRight cert 16) 0xffff
+  set act1 := Nat.land (Nat.shiftRight cert 32) 0xffff
+  set r1 := Nat.land (Nat.shiftRight cert 48) r1Mask256
+  set sl := unpackR8All cert
+  set ev0 := buildArr16 fun k =>
+    if Nat.testBit act0 k && Nat.testBit halt0 k then evalSubFuel 34 rule (Nat.ble 8 k) (Nat.land k 7)
+    else none
+  simp only [Bool.and_eq_true] at hchk
+  rcases hchk with ⟨⟨⟨⟨⟨⟨h_a0f, h_a1f⟩, _⟩, _⟩, h_b1⟩, h_b2⟩, h_b3⟩
+  rw [allRange_iff] at h_b1 h_b2 h_b3
+  by_cases hn1 : n = 1
+  · subst hn1
+    have hinp2 : input < 2 := by simpa using hinp
+    have hact0_i : Nat.testBit act0 (keyIdx8 false input) = true := by
+      rw [keyIdx8_false]; exact low8_all_true h_a0f (by omega)
+    obtain ⟨hh0, hev⟩ := (hinv k 0 false 0 input (by omega) (by decide) es eh (by simpa using hsub)).1 rfl hact0_i
+    rw [keyIdx8_false] at hh0 hact0_i
+    have hb1 := h_b1 input hinp2
+    rw [hh0] at hb1
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hb1
+    have hev_g : ev0.get input = some (k, es, eh) := by
+      rw [buildArr16_get _ (by omega : input < 16)]
+      have hb8 : Nat.ble 8 input = false := by interval_cases input <;> decide
+      have hl7 : Nat.land input 7 = input := by interval_cases input <;> decide
+      simp [hact0_i, hh0, hb8, hl7, hev]
+    rw [hev_g] at hb1
+    simp only [Nat.ble_eq] at hb1
+    norm_num; omega
+  · by_cases hn2 : n = 2
+    · subst hn2
+      have hinp4 : input < 4 := by simpa using hinp
+      have hact0_i : Nat.testBit act0 (keyIdx8 false input) = true := by
+        rw [keyIdx8_false]; exact low8_all_true h_a0f (by omega)
+      obtain ⟨hh0, hev⟩ := (hinv k 0 false 0 input (by omega) (by decide) es eh (by simpa using hsub)).1 rfl hact0_i
+      rw [keyIdx8_false] at hh0 hact0_i
+      have hb2 := h_b2 input hinp4
+      rw [hh0] at hb2
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hb2
+      have hev_g : ev0.get input = some (k, es, eh) := by
+        rw [buildArr16_get _ (by omega : input < 16)]
+        have hb8 : Nat.ble 8 input = false := by interval_cases input <;> decide
+        have hl7 : Nat.land input 7 = input := by interval_cases input <;> decide
+        simp [hact0_i, hh0, hb8, hl7, hev]
+      rw [hev_g] at hb2
+      simp only [Nat.ble_eq] at hb2
+      norm_num; omega
+    · by_cases hn3 : n = 3
+      · subst hn3
+        have hinp8 : input < 8 := by simpa using hinp
+        have hact0_i : Nat.testBit act0 (keyIdx8 false input) = true := by
+          rw [keyIdx8_false]; exact low8_all_true h_a0f hinp8
+        obtain ⟨hh0, hev⟩ := (hinv k 0 false 0 input hinp8 (by decide) es eh (by simpa using hsub)).1 rfl hact0_i
+        rw [keyIdx8_false] at hh0 hact0_i
+        have hb3 := ((Bool.and_eq_true _ _).mp (h_b3 input hinp8)).1
+        rw [hh0] at hb3
+        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hb3
+        have hev_g : ev0.get input = some (k, es, eh) := by
+          rw [buildArr16_get _ (by omega : input < 16)]
+          have hb8 : Nat.ble 8 input = false := by interval_cases input <;> decide
+          have hl7 : Nat.land input 7 = input := by interval_cases input <;> decide
+          simp [hact0_i, hh0, hb8, hl7, hev]
+        rw [hev_g] at hb3
+        simp only [Nat.ble_eq] at hb3
+        norm_num; omega
+      · have hn4 : 4 ≤ n := by omega
+        set m := n - 3
+        have hm1 : 1 ≤ m := by omega
+        have hq_lt : input / 8 < 2 ^ m := by
+          have hpow : 2 ^ n = 8 * 2 ^ m := by rw [show n = m + 3 by omega, pow_add]; ring
+          omega
+        have hr8_lt : input % 8 < 8 := by omega
+        have hinp_eq : 8 * (input / 8) + input % 8 = input := by omega
+        rw [← hinp_eq] at hsub
+        have hact1_i : Nat.testBit act1 (keyIdx8 false (input % 8)) = true := by
+          rw [keyIdx8_false]; exact low8_all_true h_a1f hr8_lt
+        obtain ⟨hr1_ok, _, ht_ok⟩ := (hinv k m false (input / 8) (input % 8) hr8_lt hq_lt es eh hsub).2 hm1 hact1_i
+        rw [keyIdx8_false] at hr1_ok ht_ok
+        have hb3_r1 := ((Bool.and_eq_true _ _).mp (h_b3 (input % 8) hr8_lt)).2
+        set r8 := input % 8
+        set rkMask := Nat.land (Nat.shiftRight r1 (16 * r8)) 0xffff
+        cases hzf : Nat.beq rkMask 0 with
+        | true =>
+          have hfalse := mask_zero_testBit_false (eo := keyIdx8 es (eh % 8)) hzf
+          rw [testBit_u16 _ _ _ (keyIdx8_lt (by omega)), hr1_ok] at hfalse; cases hfalse
+        | false =>
+          rw [hzf] at hb3_r1
+          simp only [Bool.false_eq_true, ↓reduceIte] at hb3_r1
+          rcases hsl_r : sl.get r8 with ⟨ar, br, qr, ur⟩
+          unfold Tlin8Val at ht_ok
+          rw [hsl_r] at hb3_r1 ht_ok
+          dsimp only [] at ht_ok
+          simp only [Bool.and_eq_true, Nat.ble_eq] at hb3_r1
+          rcases hb3_r1 with ⟨⟨ht1, hq⟩, hu⟩
+          by_cases hnlt5 : n < 5
+          · simp only [hnlt5, ↓reduceIte]
+            have : n = 4 := by omega
+            subst this
+            have hm_eq : m = 1 := rfl
+            rw [hm_eq] at ht_ok; norm_num; omega
+          · simp only [hnlt5, ↓reduceIte]
+            obtain ⟨j, hm_j⟩ : ∃ j, m = j + 2 := ⟨m - 2, by omega⟩
+            have hdom := r8_lin_le_exp j
+            have hj7 : j + 7 = n + 2 := by omega
+            have hmul := Nat.mul_le_mul_right (j + 2) hq
+            rw [hm_j] at ht_ok
+            rw [hj7] at hdom
+            omega
+
+def certR8_425 : ℕ := 0x100010100010100010100010100010100010100010100010100010300010500010700010100010300010100010100014000004010000010040000040100000100001000000100010000010000000000ffffffffff74
+def certR8_441 : ℕ := 0x100010100010100010100010100010100010100010100010150020300010500010700010328010300010528010728018000004020000010080000040200000100408000004000400040080000400040ffffffffff74
+def certR8_2205 : ℕ := 0x100010100010100010100010100010100010100010100011128020f28020300010d28020700010500010300010b28020080400000201000000804000002010000020002100000020002000201000002fffffffffffe
+def certR8_2207 : ℕ := 0x100010100010100010100010100010100010100010100010100010100010300010100010700010500010300010100010080800000202000000808000002020000000000800000000080008008000000ffffffffff2e
+def certR8_3427 : ℕ := 0x708110100010300010100010500010100010300010100010910110100010b10110100010700010100010900010100010420008040000020002000080400000240004000400010004000040040000100ffffffffffff
+def certR8_3854 : ℕ := 0x100010300010100010500010100010300010100010508020100010900010100010700010100010d08020100010b08020040200000100004000402000001200480000200200002000800020002000200fffffffffefa
+
+set_option maxHeartbeats 1000000 in
+lemma ok_r8_all :
+    (checkR8Lin 425 certR8_425 && checkR8Lin 441 certR8_441 &&
+     checkR8Lin 2205 certR8_2205 && checkR8Lin 2207 certR8_2207 &&
+     checkR8Lin 3427 certR8_3427 && checkR8Lin 3854 certR8_3854) = true := rfl
+
+end V11R8Test
+
+
+namespace V11Special8
+
+open OMA.S_oeis_a393317
+open V11SoundTest
+
+def targetBound (n : ℕ) : ℕ :=
+  if n < 5 then 2 * (n + 2) ^ 2 - 1 else 2 ^ (n + 2) - 3
+
+-- ============================================================================
+-- Part 0: Shared Bit-Length (bl), Popcount (ones), and Zero-Count (zh) Toolkit
+-- ============================================================================
+
+def bl : ℕ → ℕ
+  | 0 => 0
+  | n + 1 => bl ((n + 1) / 2) + 1
+
+@[simp] lemma bl_zero : bl 0 = 0 := by unfold bl; rfl
+
+lemma bl_succ (k : ℕ) : bl (k + 1) = bl ((k + 1) / 2) + 1 := by
+  conv_lhs => unfold bl
+
+lemma bl_pos {h : ℕ} (hh : 1 ≤ h) : bl h = bl (h / 2) + 1 := by
+  obtain ⟨k, rfl⟩ : ∃ k, h = k + 1 := ⟨h - 1, by omega⟩
+  exact bl_succ k
+
+lemma bl_even_pos {q : ℕ} (hq : 1 ≤ q) : bl (2 * q) = bl q + 1 := by
+  rw [bl_pos (by omega), show 2 * q / 2 = q by omega]
+
+lemma bl_odd (q : ℕ) : bl (2 * q + 1) = bl q + 1 := by
+  rw [bl_pos (by omega), show (2 * q + 1) / 2 = q by omega]
+
+lemma bl_pos_iff {h : ℕ} : 1 ≤ bl h ↔ 1 ≤ h := by
+  cases h with
+  | zero => simp
+  | succ k => rw [bl_succ]; omega
+
+lemma bl_le_of_lt_pow : ∀ n h : ℕ, h < 2 ^ n → bl h ≤ n := by
+  intro n
+  induction n with
+  | zero =>
+    intro h hh
+    have : h = 0 := by simpa using hh
+    subst this; simp
+  | succ n ih =>
+    intro h hh
+    by_cases h0 : h = 0
+    · subst h0; simp
+    · rw [bl_pos (by omega)]
+      have hdiv : h / 2 < 2 ^ n := by rw [Nat.pow_succ] at hh; omega
+      have := ih (h / 2) hdiv
+      omega
+
+def ones : ℕ → ℕ
+  | 0 => 0
+  | n + 1 => ones ((n + 1) / 2) + (n + 1) % 2
+
+@[simp] lemma ones_zero : ones 0 = 0 := by unfold ones; rfl
+
+lemma ones_succ (k : ℕ) : ones (k + 1) = ones ((k + 1) / 2) + (k + 1) % 2 := by
+  conv_lhs => unfold ones
+
+lemma ones_pos_eq {h : ℕ} (hh : 1 ≤ h) : ones h = ones (h / 2) + h % 2 := by
+  obtain ⟨k, rfl⟩ : ∃ k, h = k + 1 := ⟨h - 1, by omega⟩
+  exact ones_succ k
+
+lemma ones_even (q : ℕ) : ones (2 * q) = ones q := by
+  by_cases hq : q = 0
+  · subst hq; simp
+  · rw [ones_pos_eq (by omega), show 2 * q / 2 = q by omega, show 2 * q % 2 = 0 by omega]; omega
+
+lemma ones_odd (q : ℕ) : ones (2 * q + 1) = ones q + 1 := by
+  rw [ones_pos_eq (by omega), show (2 * q + 1) / 2 = q by omega, show (2 * q + 1) % 2 = 1 by omega]
+
+lemma ones_pos : ∀ h : ℕ, 1 ≤ h → 1 ≤ ones h := by
+  intro h
+  induction h using Nat.strong_induction_on with
+  | h h ih =>
+    intro hh
+    rw [ones_pos_eq hh]
+    by_cases hp : h % 2 = 1
+    · omega
+    · have hdiv : 1 ≤ h / 2 := by omega
+      have := ih (h / 2) (by omega) hdiv
+      omega
+
+lemma ones_le_bl : ∀ h : ℕ, ones h ≤ bl h := by
+  intro h
+  induction h using Nat.strong_induction_on with
+  | h h ih =>
+    by_cases hh : h = 0
+    · subst hh; simp
+    · rw [ones_pos_eq (by omega), bl_pos (by omega)]
+      have := ih (h / 2) (by omega)
+      omega
+
+def zh (h : ℕ) : ℕ := bl h - ones h
+
+@[simp] lemma zh_zero : zh 0 = 0 := by unfold zh; simp
+
+lemma zh_odd (q : ℕ) : zh (2 * q + 1) = zh q := by
+  unfold zh
+  have := ones_le_bl q
+  rw [bl_odd, ones_odd]; omega
+
+lemma zh_even_pos {q : ℕ} (hq : 1 ≤ q) : zh (2 * q) = zh q + 1 := by
+  unfold zh
+  have := ones_le_bl q
+  rw [bl_even_pos hq, ones_even]; omega
+
+lemma zh_lt_bl {h : ℕ} (hh : 1 ≤ h) : zh h ≤ bl h - 1 := by
+  unfold zh
+  have := ones_pos h hh
+  have := ones_le_bl h
+  omega
+
+lemma eq_two_pow_sub_one_of_zh_zero : ∀ h : ℕ, zh h = 0 → h = 2 ^ bl h - 1 := by
+  intro h
+  induction h using Nat.strong_induction_on with
+  | h h ih =>
+    intro hz
+    by_cases h0 : h = 0
+    · subst h0; simp
+    · by_cases hev : h % 2 = 0
+      · obtain ⟨q, rfl⟩ : ∃ q, h = 2 * q := ⟨h / 2, by omega⟩
+        have hq : 1 ≤ q := by omega
+        rw [zh_even_pos hq] at hz; omega
+      · obtain ⟨q, rfl⟩ : ∃ q, h = 2 * q + 1 := ⟨h / 2, by omega⟩
+        rw [zh_odd] at hz
+        have hq_eq := ih q (by omega) hz
+        rw [bl_odd, Nat.pow_succ]
+        have hpos : 1 ≤ 2 ^ bl q := Nat.one_le_pow _ 2 (by decide)
+        omega
+
+lemma bl_zh_two_pow_sub_one : ∀ m : ℕ, bl (2 ^ m - 1) = m ∧ zh (2 ^ m - 1) = 0 := by
+  intro m
+  induction m with
+  | zero => simp
+  | succ m ih =>
+    have hpos : 1 ≤ 2 ^ m := Nat.one_le_pow m 2 (by decide)
+    have heq : 2 ^ (m + 1) - 1 = 2 * (2 ^ m - 1) + 1 := by rw [Nat.pow_succ]; omega
+    rw [heq, bl_odd, zh_odd, ih.1, ih.2]
+    exact ⟨rfl, rfl⟩
+
+lemma bl_1 : bl 1 = 1 := (bl_zh_two_pow_sub_one 1).1
+lemma zh_1 : zh 1 = 0 := (bl_zh_two_pow_sub_one 1).2
+lemma bl_7 : bl 7 = 3 := (bl_zh_two_pow_sub_one 3).1
+lemma zh_7 : zh 7 = 0 := (bl_zh_two_pow_sub_one 3).2
+
+-- Fast computable zh for trap predicates
+def zhFastAux : ℕ → ℕ → ℕ
+  | 0, _ => 0
+  | _ + 1, 0 => 0
+  | fuel + 1, h =>
+    let q := Nat.shiftRight h 1
+    if Nat.testBit h 0 then zhFastAux fuel q
+    else if Nat.beq q 0 then 0 else zhFastAux fuel q + 1
+
+lemma zhFastAux_eq : ∀ fuel h : ℕ, h < 2 ^ fuel → zhFastAux fuel h = zh h := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro h hh; have : h = 0 := by simpa using hh
+    subst this; simp [zhFastAux]
+  | succ f ih =>
+    intro h hh
+    cases h with
+    | zero => simp [zhFastAux]
+    | succ k =>
+      change (let q := Nat.shiftRight (k + 1) 1
+        if Nat.testBit (k + 1) 0 then zhFastAux f q
+        else if Nat.beq q 0 then 0 else zhFastAux f q + 1) = zh (k + 1)
+      rw [shiftRight_1, testBit_zero_eq]
+      have hdiv : (k + 1) / 2 < 2 ^ f := by rw [Nat.pow_succ] at hh; omega
+      by_cases hod : (k + 1) % 2 = 1
+      · simp only [hod, decide_true, ↓reduceIte]
+        have heq : k + 1 = 2 * ((k + 1) / 2) + 1 := by omega
+        conv_rhs => rw [heq, zh_odd]
+        exact ih _ hdiv
+      · have hev : ¬ ((k + 1) % 2 = 1) := hod
+        simp only [hev, decide_false, Bool.false_eq_true, ↓reduceIte]
+        have hqpos : 1 ≤ (k + 1) / 2 := by omega
+        have hbq : Nat.beq ((k + 1) / 2) 0 = false := by
+          rw [V11SoundTest.beq_eq_decide]; exact decide_eq_false (by omega)
+        rw [hbq]
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        have heq : k + 1 = 2 * ((k + 1) / 2) := by omega
+        conv_rhs => rw [heq, zh_even_pos hqpos]
+        rw [ih _ hdiv]
+
+-- ============================================================================
+-- Part 1: Stack-Trap Rules 2574 and 2830 (Exact 1-Step Lyapunov Function)
+-- ============================================================================
+
+def countTrue : List Bool → ℕ
+  | [] => 0
+  | b :: L => b.toNat + countTrue L
+
+lemma countTrue_le_len : ∀ L : List Bool, countTrue L ≤ L.length := by
+  intro L
+  induction L with
+  | nil => simp [countTrue]
+  | cons b L ih =>
+    simp only [countTrue, List.length_cons]
+    have : b.toNat ≤ 1 := by cases b <;> decide
+    omega
+
+def Vtrap (n : ℕ) (c : Config) : ℕ :=
+  2 * n * (ones c.high - 1) +
+  (if c.high % 2 = 0 then 2 * n - 1 - c.lower.length else countTrue c.lower + 1)
+
+lemma step_2574_2830_shape {r : ℕ} (hr : r = 2574 ∨ r = 2830) (c : Config) :
+    if c.high % 2 = 0 then
+      ∃ ns w : Bool, step r c = some ⟨ns, w :: c.lower, c.high / 2⟩
+    else
+      ∃ ns : Bool, step r c = outward ns (2 * (c.high / 2)) c.lower := by
+  rcases c with ⟨s, L, h⟩
+  dsimp only []
+  rw [step_eq_decodeFast, testBit_zero_eq]
+  by_cases hev : h % 2 = 0
+  · have hod : decide (h % 2 = 1) = false := decide_eq_false (by omega)
+    rw [hod]; simp only [hev, ↓reduceIte]
+    rcases hr with rfl | rfl
+    · cases s
+      · have hd : decodeStepFast 2574 false false = (false, false, false) := by decide
+        rw [hd]; exact ⟨false, false, rfl⟩
+      · have hd : decodeStepFast 2574 true false = (true, true, false) := by decide
+        rw [hd]; exact ⟨true, true, rfl⟩
+    · cases s
+      · have hd : decodeStepFast 2830 false false = (true, false, false) := by decide
+        rw [hd]; exact ⟨true, false, rfl⟩
+      · have hd : decodeStepFast 2830 true false = (true, true, false) := by decide
+        rw [hd]; exact ⟨true, true, rfl⟩
+  · have hod : decide (h % 2 = 1) = true := decide_eq_true (by omega)
+    rw [hod]; simp only [hev, ↓reduceIte]
+    rcases hr with rfl | rfl
+    · cases s
+      · have hd : decodeStepFast 2574 false true = (true, false, true) := by decide
+        rw [hd]; exact ⟨true, rfl⟩
+      · have hd : decodeStepFast 2574 true true = (false, false, true) := by decide
+        rw [hd]; exact ⟨false, rfl⟩
+    · cases s
+      · have hd : decodeStepFast 2830 false true = (true, false, true) := by decide
+        rw [hd]; exact ⟨true, rfl⟩
+      · have hd : decodeStepFast 2830 true true = (false, false, true) := by decide
+        rw [hd]; exact ⟨false, rfl⟩
+
+lemma no_halt_high_zero {r : ℕ} (hr : r = 2574 ∨ r = 2830) :
+    ∀ k : ℕ, ∀ c : Config, c.high = 0 → ¬ Runs r c k none := by
+  intro k
+  induction k using Nat.strong_induction_on with
+  | h k ih =>
+    intro c hc0 hrun
+    have hsh := step_2574_2830_shape hr c
+    rw [hc0] at hsh
+    simp only [Nat.zero_mod, ↓reduceIte, Nat.zero_div] at hsh
+    obtain ⟨ns, w, hstep⟩ := hsh
+    obtain ⟨t, rfl, hrt⟩ := runs_of_step_some_none hstep hrun
+    exact ih t (by omega) _ rfl hrt
+
+lemma runs_high_pos {r : ℕ} (hr : r = 2574 ∨ r = 2830) {c : Config} {k : ℕ}
+    (hrun : Runs r c k none) : 1 ≤ c.high := by
+  by_cases h0 : c.high = 0
+  · exfalso; exact no_halt_high_zero hr k c h0 hrun
+  · omega
+
+lemma step_2574_2830_inv {r n : ℕ} (hr : r = 2574 ∨ r = 2830) (hn : 1 ≤ n)
+    {c d : Config} (hstep : step r c = some d)
+    (hc_pos : 1 ≤ c.high) (hd_pos : 1 ≤ d.high)
+    (hfit : c.high * 2 ^ c.lower.length < 2 ^ n) :
+    d.high * 2 ^ d.lower.length < 2 ^ n ∧ Vtrap n d + 1 ≤ Vtrap n c := by
+  have hsh := step_2574_2830_shape hr c
+  by_cases hev : c.high % 2 = 0
+  · simp only [hev, ↓reduceIte] at hsh
+    obtain ⟨ns, w, hs⟩ := hsh
+    rw [hs] at hstep; injection hstep with hd; subst hd
+    obtain ⟨q, hcq⟩ : ∃ q, c.high = 2 * q := ⟨c.high / 2, by omega⟩
+    have hq_pos : 1 ≤ q := by omega
+    have hdiv_eq : c.high / 2 = q := by omega
+    have hd_fit : (c.high / 2) * 2 ^ (w :: c.lower).length < 2 ^ n := by
+      simp only [List.length_cons, Nat.pow_succ]
+      rw [hdiv_eq]
+      calc q * (2 ^ c.lower.length * 2) = 2 * q * 2 ^ c.lower.length := by ring
+        _ = c.high * 2 ^ c.lower.length := by rw [hcq]
+        _ < 2 ^ n := hfit
+    refine ⟨hd_fit, ?_⟩
+    have hlen_lt : c.lower.length + 2 ≤ n := by
+      by_contra hbad
+      have hge : n ≤ c.lower.length + 1 := by omega
+      have hp1 : 2 ^ n ≤ 2 ^ (c.lower.length + 1) := Nat.pow_le_pow_right (by decide) hge
+      rw [Nat.pow_succ] at hp1
+      have hp2 : 2 * 2 ^ c.lower.length ≤ c.high * 2 ^ c.lower.length :=
+        Nat.mul_le_mul_right _ (by omega)
+      omega
+    unfold Vtrap
+    simp only [hev, ↓reduceIte, List.length_cons]
+    rw [hdiv_eq, hcq, ones_even]
+    by_cases hq_ev : q % 2 = 0
+    · simp only [hq_ev, ↓reduceIte]; omega
+    · simp only [hq_ev, ↓reduceIte, countTrue]
+      have hct := countTrue_le_len c.lower
+      have hw1 : w.toNat ≤ 1 := by cases w <;> decide
+      omega
+  · simp only [hev, ↓reduceIte] at hsh
+    obtain ⟨ns, hsh_out⟩ := hsh
+    rw [hsh_out] at hstep
+    cases hL : c.lower with
+    | nil => rw [hL] at hstep; cases hstep
+    | cons bit L' =>
+      rw [hL] at hstep
+      simp only [outward, Option.some.injEq] at hstep
+      subst hstep
+      obtain ⟨q, hcq⟩ : ∃ q, c.high = 2 * q + 1 := ⟨c.high / 2, by omega⟩
+      have hdiv_eq : c.high / 2 = q := by omega
+      have hbit_le : bit.toNat ≤ 1 := by cases bit <;> decide
+      have hd_fit : (2 * (2 * (c.high / 2)) + bit.toNat) * 2 ^ L'.length < 2 ^ n := by
+        rw [hL, List.length_cons, Nat.pow_succ] at hfit
+        rw [hdiv_eq]; rw [hcq] at hfit
+        have hle : 2 * (2 * q) + bit.toNat ≤ 2 * (2 * q + 1) := by omega
+        calc (2 * (2 * q) + bit.toNat) * 2 ^ L'.length
+            ≤ (2 * (2 * q + 1)) * 2 ^ L'.length := Nat.mul_le_mul_right _ hle
+          _ = (2 * q + 1) * (2 ^ L'.length * 2) := by ring
+          _ < 2 ^ n := hfit
+      refine ⟨hd_fit, ?_⟩
+      unfold Vtrap
+      simp only [hev, ↓reduceIte]
+      rw [hL, hdiv_eq, hcq, ones_odd, Nat.add_sub_cancel]
+      cases bit with
+      | false =>
+        simp only [Bool.toNat_false, Nat.add_zero] at hd_pos ⊢
+        have hq_pos : 1 ≤ q := by omega
+        have h4q_ev : (2 * (2 * q)) % 2 = 0 := by omega
+        have hones_4q : ones (2 * (2 * q)) = ones q := by rw [ones_even, ones_even]
+        rw [hones_4q]
+        simp only [h4q_ev, ↓reduceIte, countTrue, Bool.toNat_false, Nat.zero_add]
+        have hq_ones : 1 ≤ ones q := ones_pos q hq_pos
+        have hmul_eq : 2 * n * (ones q - 1) + 2 * n = 2 * n * ones q := by
+          have : ones q - 1 + 1 = ones q := by omega
+          calc 2 * n * (ones q - 1) + 2 * n = 2 * n * (ones q - 1 + 1) := by ring
+            _ = 2 * n * ones q := by rw [this]
+        omega
+      | true =>
+        simp only [Bool.toNat_true]
+        have h4q_od : ¬ ((2 * (2 * q) + 1) % 2 = 0) := by omega
+        have hones_4q1 : ones (2 * (2 * q) + 1) = ones q + 1 := by rw [ones_odd, ones_even]
+        rw [hones_4q1, Nat.add_sub_cancel]
+        simp only [h4q_od, ↓reduceIte, countTrue, Bool.toNat_true]
+        omega
+
+lemma vtrap_runs_bound {r n : ℕ} (hr : r = 2574 ∨ r = 2830) (hn : 1 ≤ n) :
+    ∀ k : ℕ, ∀ c : Config, Runs r c k none → c.high * 2 ^ c.lower.length < 2 ^ n →
+      k ≤ Vtrap n c := by
+  intro k
+  induction k using Nat.strong_induction_on with
+  | h k ih =>
+    intro c hrun hfit
+    have hc_pos := runs_high_pos hr hrun
+    cases hs : step r c with
+    | none =>
+      have hk := (runs_of_step_none hs hrun).1
+      have hsh := step_2574_2830_shape hr c
+      by_cases hev : c.high % 2 = 0
+      · simp only [hev, ↓reduceIte] at hsh
+        obtain ⟨ns, w, hsw⟩ := hsh; rw [hsw] at hs; cases hs
+      · unfold Vtrap; simp only [hev, ↓reduceIte]; omega
+    | some d =>
+      obtain ⟨t, rfl, hrest⟩ := runs_of_step_some_none hs hrun
+      have hd_pos := runs_high_pos hr hrest
+      obtain ⟨hd_fit, hv_dec⟩ := step_2574_2830_inv hr hn hs hc_pos hd_pos hfit
+      have hk_le := ih t (by omega) d hrest hd_fit
+      omega
+
+lemma two_n_sq_le_target (n : ℕ) (hn : 1 ≤ n) : 2 * n * n - 2 * n + 1 ≤ targetBound n := by
+  unfold targetBound
+  by_cases hlt : n < 5
+  · simp only [hlt, ↓reduceIte]; interval_cases n <;> decide
+  · simp only [hlt, ↓reduceIte]
+    obtain ⟨j, rfl⟩ : ∃ j, n = j + 5 := ⟨n - 5, by omega⟩
+    have hdom : ∀ j : ℕ, 2 * (j + 5) * (j + 5) + 4 ≤ 2 ^ (j + 7) := by
+      intro j
+      induction j with
+      | zero => decide
+      | succ j ih =>
+        have hlin : ∀ m : ℕ, 4 * m + 22 ≤ 2 ^ (m + 7) := by
+          intro m; induction m with
+          | zero => decide
+          | succ m ihm => rw [show m + 1 + 7 = (m + 7) + 1 by omega, Nat.pow_succ]; omega
+        have hl := hlin j
+        have hexp : 2 * (j + 1 + 5) * (j + 1 + 5) + 4 =
+            (2 * (j + 5) * (j + 5) + 4) + (4 * j + 22) := by ring
+        rw [hexp, show j + 1 + 7 = (j + 7) + 1 by omega, Nat.pow_succ]; omega
+    have hd := hdom j
+    rw [show j + 5 + 2 = j + 7 by omega]
+    omega
+
+lemma bound_2574_2830 {r n input k : ℕ} (hr : r = 2574 ∨ r = 2830)
+    (hn : 0 < n) (hinp : input < 2 ^ n)
+    (hrun : Runs r ⟨false, [], input⟩ k none) :
+    k ≤ targetBound n := by
+  have hinp_pos : 1 ≤ input := runs_high_pos hr hrun
+  have hfit : input * 2 ^ ([] : List Bool).length < 2 ^ n := by simpa using hinp
+  have hkv := vtrap_runs_bound hr hn k ⟨false, [], input⟩ hrun hfit
+  have hbl : bl input ≤ n := bl_le_of_lt_pow n input hinp
+  have hones_bl : ones input ≤ bl input := ones_le_bl input
+  have htarg := two_n_sq_le_target n hn
+  unfold Vtrap at hkv
+  simp only [List.length_nil, countTrue] at hkv
+  by_cases hev : input % 2 = 0
+  · simp only [hev, ↓reduceIte] at hkv
+    obtain ⟨q, rfl⟩ : ∃ q, input = 2 * q := ⟨input / 2, by omega⟩
+    have hq_pos : 1 ≤ q := by omega
+    have hones_lt : ones (2 * q) ≤ n - 1 := by
+      have := ones_le_bl q
+      have := bl_even_pos hq_pos
+      rw [ones_even]; omega
+    have hmul : 2 * n * (ones (2 * q) - 1) ≤ 2 * n * (n - 2) :=
+      Nat.mul_le_mul_left _ (by omega)
+    have h2 : 2 * n * (n - 2) + (2 * n - 1) ≤ 2 * n * n - 2 * n + 1 := by
+      by_cases hn1 : n = 1
+      · subst hn1; omega
+      · have hsub : n - 2 + 2 = n := by omega
+        have heq : 2 * n * (n - 2) + 4 * n = 2 * n * n := by
+          calc 2 * n * (n - 2) + 4 * n = 2 * n * (n - 2 + 2) := by ring
+            _ = 2 * n * n := by rw [hsub]
+        omega
+    omega
+  · simp only [hev, ↓reduceIte] at hkv
+    have hmul : 2 * n * (ones input - 1) ≤ 2 * n * (n - 1) :=
+      Nat.mul_le_mul_left _ (by omega)
+    have heq : 2 * n * (n - 1) + 2 * n = 2 * n * n := by
+      have hsub : n - 1 + 1 = n := by omega
+      calc 2 * n * (n - 1) + 2 * n = 2 * n * (n - 1 + 1) := by ring
+        _ = 2 * n * n := by rw [hsub]
+    omega
+
+-- ============================================================================
+-- Part 2: Shared B-State Lemma for 1507 & 3555, and Complete Proof of 3555
+-- ============================================================================
+
+lemma subRun_1507_3555_B {r : ℕ} (hr : r = 1507 ∨ r = 3555) :
+    ∀ h : ℕ,
+      (zh h = 0 → SubRun r true h (2 * bl h + 1) (decide (bl h % 2 = 1)) (2 ^ (bl h + 1) - 1)) ∧
+      (1 ≤ zh h → ∃ k es eh, SubRun r true h k es eh ∧
+        k ≤ 2 * bl h - 1 ∧ 1 ≤ eh ∧ bl eh = bl h ∧ zh eh = zh h - 1) := by
+  intro h
+  induction h using Nat.strong_induction_on with
+  | h h ih =>
+    have hd_f0 : decodeStepFast r true false = (false, true, true) := by
+      rcases hr with rfl | rfl <;> decide
+    have hd_a0 : decodeStepFast r false false = (true, true, true) := by
+      rcases hr with rfl | rfl <;> decide
+    have hd_b1 : decodeStepFast r true true = (true, false, false) := by
+      rcases hr with rfl | rfl <;> decide
+    by_cases hev : h % 2 = 0
+    · have htb : Nat.testBit h 0 = false := by rw [testBit_zero_eq]; exact decide_eq_false (by omega)
+      have hout : SubRun r true h 1 false (h + 1) := by
+        have hs := subRun_outF (h := h) (by rw [htb]; exact hd_f0)
+        have hval : 2 * (h / 2) + true.toNat = h + 1 := by simp; omega
+        rw [hval] at hs; exact hs
+      constructor
+      · intro hz0
+        by_cases h0 : h = 0
+        · subst h0; simpa using hout
+        · obtain ⟨q, rfl⟩ : ∃ q, h = 2 * q := ⟨h / 2, by omega⟩
+          rw [zh_even_pos (by omega)] at hz0; omega
+      · intro hz1
+        obtain ⟨q, rfl⟩ : ∃ q, h = 2 * q := ⟨h / 2, by omega⟩
+        have hq : 1 ≤ q := by
+          rcases Nat.eq_zero_or_pos q with rfl | hqp
+          · simp at hz1
+          · exact hqp
+        refine ⟨1, false, 2 * q + 1, hout, ?_, by omega, ?_, ?_⟩
+        · rw [bl_even_pos hq]; omega
+        · rw [bl_odd, bl_even_pos hq]
+        · rw [zh_odd, zh_even_pos hq]; omega
+    · obtain ⟨q, rfl⟩ : ∃ q, h = 2 * q + 1 := ⟨h / 2, by omega⟩
+      have htb : Nat.testBit (2 * q + 1) 0 = true := by rw [testBit_zero_eq]; exact decide_eq_true (by omega)
+      have hdiv : (2 * q + 1) / 2 = q := by omega
+      have step2 : ∀ es1 eh1, SubRun r es1 (2 * eh1) 1 (!es1) (2 * eh1 + 1) := by
+        intro es1 eh1
+        have htb2 : Nat.testBit (2 * eh1) 0 = false := by rw [testBit_zero_eq]; exact decide_eq_false (by omega)
+        have hv : 2 * (2 * eh1 / 2) + true.toNat = 2 * eh1 + 1 := by simp
+        cases es1
+        · have hs := subRun_outF (h := 2 * eh1) (by rw [htb2]; exact hd_a0)
+          rw [hv] at hs; exact hs
+        · have hs := subRun_outF (h := 2 * eh1) (by rw [htb2]; exact hd_f0)
+          rw [hv] at hs; exact hs
+      constructor
+      · intro hz0
+        rw [zh_odd] at hz0
+        have hsub1 := (ih q (by omega)).1 hz0
+        have hcomb := subRun_inF (h := 2 * q + 1) (by rw [htb]; exact hd_b1)
+          (by simpa [hdiv] using hsub1) (by simpa using step2 (decide (bl q % 2 = 1)) (2 ^ (bl q + 1) - 1))
+        rw [bl_odd]
+        have htime : 1 + (2 * bl q + 1) + 1 = 2 * (bl q + 1) + 1 := by omega
+        have hst : (!decide (bl q % 2 = 1)) = decide ((bl q + 1) % 2 = 1) := by
+          by_cases hp : bl q % 2 = 1
+          · have hp2 : (bl q + 1) % 2 = 0 := by omega
+            simp [hp, hp2]
+          · have hp2 : (bl q + 1) % 2 = 1 := by omega
+            simp [hp, hp2]
+        have hp1 : 1 ≤ 2 ^ (bl q + 1) := Nat.one_le_pow _ 2 (by decide)
+        have heh : 2 * (2 ^ (bl q + 1) - 1) + 1 = 2 ^ (bl q + 1 + 1) - 1 := by rw [Nat.pow_succ]; omega
+        rw [htime, hst, heh] at hcomb
+        exact hcomb
+      · intro hz1
+        rw [zh_odd] at hz1
+        obtain ⟨k₁, es₁, eh₁, hsub1, hk1, heh1_pos, hbl1, hzh1⟩ := (ih q (by omega)).2 hz1
+        have hcomb := subRun_inF (h := 2 * q + 1) (by rw [htb]; exact hd_b1)
+          (by simpa [hdiv] using hsub1) (by simpa using step2 es₁ eh₁)
+        refine ⟨1 + k₁ + 1, !es₁, 2 * eh₁ + 1, hcomb, ?_, by omega, ?_, ?_⟩
+        · have hq_pos : 1 ≤ q := by
+            rcases Nat.eq_zero_or_pos q with rfl | hqp
+            · simp at hz1
+            · exact hqp
+          have := bl_pos_iff.mpr hq_pos
+          rw [bl_odd]; omega
+        · rw [bl_odd, bl_odd, hbl1]
+        · rw [zh_odd, zh_odd, hzh1]
+
+lemma subRun_3555_bound :
+    ∀ k : ℕ, ∀ s : Bool, ∀ h : ℕ, ∀ es : Bool, ∀ eh : ℕ,
+      SubRun 3555 s h k es eh →
+        (zh h = 0 → zh eh = 0 ∧ bl eh ≤ bl h + 3 ∧ k ≤ 6 * bl h + 7) ∧
+        (1 ≤ zh h → k ≤ 2 * bl h * zh h + 6 * bl h + 7) := by
+  intro k
+  induction k using Nat.strong_induction_on with
+  | h k ih =>
+    intro s h es eh hsub
+    cases s
+    · -- s = false (state A)
+      have hinv := subRun_invF hsub
+      by_cases hev : h % 2 = 0
+      · have htb : Nat.testBit h 0 = false := by rw [testBit_zero_eq]; exact decide_eq_false (by omega)
+        have hd : decodeStepFast 3555 false false = (true, true, true) := by decide
+        rw [htb, hd] at hinv
+        simp only [↓reduceIte] at hinv
+        rcases hinv with ⟨rfl, rfl, rfl⟩
+        constructor
+        · intro hz0
+          by_cases h0 : h = 0
+          · subst h0
+            simp only [Nat.zero_div, Nat.mul_zero, Bool.toNat_true, Nat.zero_add, bl_1, zh_1, bl_zero]
+            exact ⟨trivial, by decide, by decide⟩
+          · obtain ⟨q, rfl⟩ : ∃ q, h = 2 * q := ⟨h / 2, by omega⟩
+            rw [zh_even_pos (by omega)] at hz0; omega
+        · intro _; omega
+      · obtain ⟨q, rfl⟩ : ∃ q, h = 2 * q + 1 := ⟨h / 2, by omega⟩
+        have htb : Nat.testBit (2 * q + 1) 0 = true := by rw [testBit_zero_eq]; exact decide_eq_true (by omega)
+        have hd : decodeStepFast 3555 false true = (true, true, false) := by decide
+        rw [htb, hd, show (2 * q + 1) / 2 = q by omega] at hinv
+        simp only [Bool.false_eq_true, ↓reduceIte, Bool.toNat_true] at hinv
+        obtain ⟨k₁, es₁, eh₁, k₂, rfl, hsub₁, hsub₂⟩ := hinv
+        have hk1_pos := subRun_pos hsub₁
+        have hk2_pos := subRun_pos hsub₂
+        have hb_lem := subRun_1507_3555_B (Or.inr rfl) q
+        constructor
+        · intro hz0
+          rw [zh_odd] at hz0
+          obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub₁ (hb_lem.1 hz0)
+          have hp1 : 1 ≤ 2 ^ (bl q + 1) := Nat.one_le_pow _ 2 (by decide)
+          have harg2 : 2 * (2 ^ (bl q + 1) - 1) + 1 = 2 ^ (bl q + 2) - 1 := by
+            rw [show bl q + 2 = (bl q + 1) + 1 by omega, Nat.pow_succ]; omega
+          rw [harg2] at hsub₂
+          by_cases hpar : bl q % 2 = 1
+          · simp only [hpar, decide_true] at hsub₂
+            have hb2 := (subRun_1507_3555_B (Or.inr rfl) (2 ^ (bl q + 2) - 1)).1 (bl_zh_two_pow_sub_one _).2
+            obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub₂ hb2
+            rw [(bl_zh_two_pow_sub_one (bl q + 2)).1, (bl_zh_two_pow_sub_one (bl q + 2 + 1)).1,
+                (bl_zh_two_pow_sub_one (bl q + 2 + 1)).2, bl_odd]
+            exact ⟨rfl, by omega, by omega⟩
+          · simp only [hpar, decide_false] at hsub₂
+            have hinv2 := subRun_invF hsub₂
+            have h2_odd : (2 ^ (bl q + 2) - 1) = 2 * (2 ^ (bl q + 1) - 1) + 1 := harg2.symm
+            have htb2 : Nat.testBit (2 ^ (bl q + 2) - 1) 0 = true := by
+              rw [h2_odd, testBit_zero_eq]; exact decide_eq_true (by omega)
+            have hdiv2 : (2 ^ (bl q + 2) - 1) / 2 = 2 ^ (bl q + 1) - 1 := by omega
+            rw [htb2, hd, hdiv2] at hinv2
+            simp only [Bool.false_eq_true, ↓reduceIte, Bool.toNat_true] at hinv2
+            obtain ⟨u₁, us₁, uh₁, u₂, rfl, hu₁, hu₂⟩ := hinv2
+            have hb_mid := (subRun_1507_3555_B (Or.inr rfl) (2 ^ (bl q + 1) - 1)).1 (bl_zh_two_pow_sub_one _).2
+            obtain ⟨rfl, rfl, rfl⟩ := subRun_det hu₁ hb_mid
+            rw [(bl_zh_two_pow_sub_one (bl q + 1)).1] at hu₂ ⊢
+            have hpar1 : (bl q + 1) % 2 = 1 := by omega
+            simp only [hpar1, decide_true] at hu₂
+            have hp2 : 1 ≤ 2 ^ (bl q + 2) := Nat.one_le_pow _ 2 (by decide)
+            have harg3 : 2 * (2 ^ (bl q + 1 + 1) - 1) + 1 = 2 ^ (bl q + 3) - 1 := by
+              change 2 * (2 ^ (bl q + 2) - 1) + 1 = 2 ^ ((bl q + 2) + 1) - 1
+              rw [Nat.pow_succ]; omega
+            rw [harg3] at hu₂
+            have hb_top := (subRun_1507_3555_B (Or.inr rfl) (2 ^ (bl q + 3) - 1)).1 (bl_zh_two_pow_sub_one _).2
+            obtain ⟨rfl, rfl, rfl⟩ := subRun_det hu₂ hb_top
+            rw [(bl_zh_two_pow_sub_one (bl q + 3)).1, (bl_zh_two_pow_sub_one (bl q + 3 + 1)).1,
+                (bl_zh_two_pow_sub_one (bl q + 3 + 1)).2, bl_odd]
+            exact ⟨rfl, by omega, by omega⟩
+        · intro hz1
+          rw [zh_odd] at hz1 ⊢
+          obtain ⟨k1', es1', eh1', hsub1', hk1', heh1_pos, hbl1, hzh1⟩ := hb_lem.2 hz1
+          obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub₁ hsub1'
+          have hq_pos : 1 ≤ q := by
+            rcases Nat.eq_zero_or_pos q with rfl | hqp
+            · simp at hz1
+            · exact hqp
+          have hblq_pos : 1 ≤ bl q := bl_pos_iff.mpr hq_pos
+          have hbl_arg2 : bl (2 * eh₁ + 1) = bl q + 1 := by rw [bl_odd, hbl1]
+          have hzh_arg2 : zh (2 * eh₁ + 1) = zh q - 1 := by rw [zh_odd, hzh1]
+          have ih2 := ih k₂ (by omega) es₁ (2 * eh₁ + 1) es eh hsub₂
+          rw [bl_odd]
+          by_cases hza0 : zh q - 1 = 0
+          · have hk2 := (ih2.1 (by omega)).2.2
+            rw [hbl_arg2] at hk2
+            have hm1 := Nat.le_mul_of_pos_right (2 * (bl q + 1)) hz1
+            omega
+          · have hk2 := ih2.2 (by omega)
+            rw [hbl_arg2, hzh_arg2] at hk2
+            have hexp : 2 * (bl q + 1) * (zh q - 1) + 2 * (bl q + 1) = 2 * (bl q + 1) * zh q := by
+              have hsub_z : zh q - 1 + 1 = zh q := by omega
+              calc 2 * (bl q + 1) * (zh q - 1) + 2 * (bl q + 1)
+                  = 2 * (bl q + 1) * (zh q - 1 + 1) := by ring
+                _ = 2 * (bl q + 1) * zh q := by rw [hsub_z]
+            omega
+    · -- s = true (state B)
+      have hb_lem := subRun_1507_3555_B (Or.inr rfl) h
+      constructor
+      · intro hz0
+        obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub (hb_lem.1 hz0)
+        rw [(bl_zh_two_pow_sub_one (bl h + 1)).1, (bl_zh_two_pow_sub_one (bl h + 1)).2]
+        exact ⟨rfl, by omega, by omega⟩
+      · intro hz1
+        obtain ⟨k', es', eh', hs', hk', _, _, _⟩ := hb_lem.2 hz1
+        obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub hs'
+        omega
+
+lemma bound_3555 {n input k : ℕ} (hn : 0 < n) (hinp : input < 2 ^ n)
+    (hrun : Runs 3555 ⟨false, [], input⟩ k none) :
+    k ≤ targetBound n := by
+  obtain ⟨es, eh, hsub⟩ := runs_none_to_subRun hrun
+  have hb := subRun_3555_bound k false input es eh hsub
+  have hbl : bl input ≤ n := bl_le_of_lt_pow n input hinp
+  have hk_quad : k ≤ 2 * n * (n - 1) + 6 * n + 7 := by
+    by_cases hz0 : zh input = 0
+    · have hk := (hb.1 hz0).2.2; omega
+    · have hk := hb.2 (by omega)
+      have hinp_pos : 1 ≤ input := by
+        rcases Nat.eq_zero_or_pos input with rfl | hip
+        · simp at hz0
+        · exact hip
+      have hzh : zh input ≤ n - 1 := by have := zh_lt_bl hinp_pos; omega
+      have hm1 : 2 * bl input * zh input ≤ 2 * n * (n - 1) :=
+        Nat.mul_le_mul (Nat.mul_le_mul_left 2 hbl) hzh
+      omega
+  unfold targetBound
+  by_cases hlt : n < 5
+  · simp only [hlt, ↓reduceIte]; interval_cases n <;> omega
+  · simp only [hlt, ↓reduceIte]
+    obtain ⟨j, rfl⟩ : ∃ j, n = j + 5 := ⟨n - 5, by omega⟩
+    have hdom : ∀ j : ℕ, 2 * (j + 5) * (j + 4) + 6 * (j + 5) + 10 ≤ 2 ^ (j + 7) := by
+      intro j
+      induction j with
+      | zero => decide
+      | succ j ih =>
+        have hlin : ∀ m : ℕ, 4 * m + 26 ≤ 2 ^ (m + 7) := by
+          intro m; induction m with
+          | zero => decide
+          | succ m ihm => rw [show m + 1 + 7 = (m + 7) + 1 by omega, Nat.pow_succ]; omega
+        have hl := hlin j
+        have hexp : 2 * (j + 1 + 5) * (j + 1 + 4) + 6 * (j + 1 + 5) + 10 =
+            (2 * (j + 5) * (j + 4) + 6 * (j + 5) + 10) + (4 * j + 26) := by ring
+        rw [hexp, show j + 1 + 7 = (j + 7) + 1 by omega, Nat.pow_succ]; omega
+    have hd := hdom j
+    simp only [show j + 5 - 1 = j + 4 by omega, show j + 5 + 2 = j + 7 by omega] at hk_quad ⊢
+    omega
+
+-- ============================================================================
+-- Part 3: Low-Depth Binary-Tree Bounded-or-Trap Checker for n <= 8
+-- ============================================================================
+
+def stepFast (rule : ℕ) (c : Config) : Option Config :=
+  let (ns, w, isOut) := decodeStepFast rule c.stateB (Nat.testBit c.high 0)
+  if isOut then outward ns (2 * (Nat.shiftRight c.high 1) + w.toNat) c.lower
+  else some ⟨ns, w :: c.lower, Nat.shiftRight c.high 1⟩
+
+lemma stepFast_eq_step (rule : ℕ) (c : Config) : stepFast rule c = step rule c := by
+  rcases c with ⟨s, L, h⟩
+  unfold stepFast
+  rw [step_eq_decodeFast, shiftRight_1]
+
+def runBoundedTrap : ℕ → ℕ → ℕ → (Config → Bool) → Config → Bool
+  | 0, _, _, _, _ => false
+  | fuel + 1, bnd, rule, trap, c =>
+    if trap c then true
+    else
+      match stepFast rule c with
+      | none => Nat.ble 1 bnd
+      | some d =>
+        if Nat.beq bnd 0 then false
+        else runBoundedTrap fuel (bnd - 1) rule trap d
+
+lemma runBoundedTrap_sound {rule : ℕ} {trap : Config → Bool}
+    (htrap : ∀ c t, trap c = true → ¬ Runs rule c t none) :
+    ∀ fuel bnd c k, runBoundedTrap fuel bnd rule trap c = true →
+      Runs rule c k none → k ≤ bnd := by
+  intro fuel
+  induction fuel with
+  | zero => intros _ _ _ h _; cases h
+  | succ f ih =>
+    intro bnd c k hchk hrun
+    unfold runBoundedTrap at hchk
+    cases htc : trap c with
+    | true => exfalso; exact htrap c k htc hrun
+    | false =>
+      rw [htc] at hchk
+      simp only [Bool.false_eq_true, ↓reduceIte] at hchk
+      cases hsf : stepFast rule c with
+      | none =>
+        rw [hsf] at hchk
+        simp only [Nat.ble_eq] at hchk
+        rw [stepFast_eq_step] at hsf
+        have hk := (runs_of_step_none hsf hrun).1
+        omega
+      | some d =>
+        rw [hsf] at hchk
+        dsimp only [] at hchk
+        cases hb0 : Nat.beq bnd 0 with
+        | true => rw [hb0] at hchk; simp at hchk
+        | false =>
+          rw [hb0] at hchk
+          simp only [Bool.false_eq_true, ↓reduceIte] at hchk
+          have hb_pos : 1 ≤ bnd := by
+            rw [V11SoundTest.beq_eq_decide] at hb0
+            have : ¬ (bnd = 0) := of_decide_eq_false hb0
+            omega
+          rw [stepFast_eq_step] at hsf
+          obtain ⟨t, rfl, hrt⟩ := runs_of_step_some_none hsf hrun
+          have := ih (bnd - 1) d t hchk hrt
+          omega
+
+def allPow2 : ℕ → ℕ → (ℕ → Bool) → Bool
+  | 0, lo, f => f lo
+  | d + 1, lo, f => allPow2 d lo f && allPow2 d (lo + Nat.shiftLeft 1 d) f
+
+lemma allPow2_iff (f : ℕ → Bool) :
+    ∀ d lo, allPow2 d lo f = true → ∀ x, lo ≤ x → x < lo + 2 ^ d → f x = true := by
+  intro d
+  induction d with
+  | zero =>
+    intro lo h x hlo hhi
+    have hx : x = lo := by omega
+    subst hx; exact h
+  | succ d ih =>
+    intro lo h x hlo hhi
+    simp only [allPow2, Bool.and_eq_true, shiftLeft_1] at h
+    by_cases hmid : x < lo + 2 ^ d
+    · exact ih lo h.1 x hlo hmid
+    · apply ih (lo + 2 ^ d) h.2 x (by omega)
+      rw [Nat.pow_succ] at hhi; omega
+
+def targetBoundFast (n : ℕ) : ℕ :=
+  if Nat.ble 5 n then Nat.shiftLeft 1 (n + 2) - 3
+  else 2 * (n + 2) * (n + 2) - 1
+
+lemma targetBoundFast_eq (n : ℕ) : targetBoundFast n = targetBound n := by
+  unfold targetBoundFast targetBound
+  rw [ble_eq_decide, shiftLeft_1]
+  by_cases h : n < 5
+  · have h5 : ¬ (5 ≤ n) := by omega
+    simp [h, h5]; ring_nf
+  · have h5 : 5 ≤ n := by omega
+    simp [h, h5]
+
+def checkSmallN8 (rule : ℕ) (trap : Config → Bool) : Bool :=
+  allRange 8 fun idx =>
+    let n := idx + 1
+    let bnd := targetBoundFast n
+    allPow2 n 0 fun inp =>
+      runBoundedTrap 160 bnd rule trap ⟨false, [], inp⟩
+
+lemma checkSmallN8_sound {rule : ℕ} {trap : Config → Bool}
+    (htrap : ∀ c t, trap c = true → ¬ Runs rule c t none)
+    (hchk : checkSmallN8 rule trap = true)
+    {n input k : ℕ} (hn1 : 0 < n) (hn8 : n ≤ 8) (hinp : input < 2 ^ n)
+    (hrun : Runs rule ⟨false, [], input⟩ k none) :
+    k ≤ targetBound n := by
+  rw [checkSmallN8, allRange_iff] at hchk
+  have h1 := hchk (n - 1) (by omega)
+  simp only [show n - 1 + 1 = n by omega] at h1
+  have h2 := allPow2_iff _ n 0 h1 input (Nat.zero_le _) (by simpa using hinp)
+  rw [targetBoundFast_eq] at h2
+  exact runBoundedTrap_sound htrap 160 (targetBound n) ⟨false, [], input⟩ k h2 hrun
+
+-- ============================================================================
+-- Part 4: Rule 1507 (Trap Proof + Exact Two-Regime Bound + n <= 8 Check)
+-- ============================================================================
+
+lemma no_subRun_1507_all_ones :
+    ∀ k : ℕ, ∀ m : ℕ, 2 ≤ m → ∀ es eh, ¬ SubRun 1507 false (2 ^ m - 1) k es eh := by
+  intro k
+  induction k using Nat.strong_induction_on with
+  | h k ih =>
+    intro m hm es eh hsub
+    have hp1 : 1 ≤ 2 ^ (m - 1) := Nat.one_le_pow _ 2 (by decide)
+    have h2m : 2 ^ m - 1 = 2 * (2 ^ (m - 1) - 1) + 1 := by
+      conv_lhs => rw [show m = (m - 1) + 1 by omega, Nat.pow_succ]
+      omega
+    have hinv := subRun_invF hsub
+    have htb : Nat.testBit (2 ^ m - 1) 0 = true := by
+      rw [h2m, testBit_zero_eq]; exact decide_eq_true (by omega)
+    have hd : decodeStepFast 1507 false true = (false, true, false) := by decide
+    have hdiv : (2 ^ m - 1) / 2 = 2 ^ (m - 1) - 1 := by omega
+    rw [htb, hd, hdiv] at hinv
+    simp only [Bool.false_eq_true, ↓reduceIte, Bool.toNat_true] at hinv
+    obtain ⟨k₁, es₁, eh₁, k₂, rfl, hsub₁, hsub₂⟩ := hinv
+    have hk1_pos := subRun_pos hsub₁
+    have hk2_pos := subRun_pos hsub₂
+    by_cases hm3 : 3 ≤ m
+    · exact ih k₁ (by omega) (m - 1) (by omega) es₁ eh₁ hsub₁
+    · have hm2 : m = 2 := by omega
+      subst hm2
+      have hev1 : evalSubFuel 10 1507 false 1 = some (7, false, 7) := rfl
+      obtain ⟨rfl, rfl, rfl⟩ := subRun_det (by simpa using hsub₁) (evalSubFuel_sound 10 1507 false 1 7 false 7 hev1)
+      exact ih k₂ (by omega) 4 (by decide) es eh (by simpa using hsub₂)
+
+def trap1507 (c : Config) : Bool :=
+  (!c.stateB) && Nat.ble 3 c.high && Nat.ble (c.high + 1) 65536 && Nat.beq (zhFastAux 16 c.high) 0
+
+lemma trap1507_sound : ∀ c t, trap1507 c = true → ¬ Runs 1507 c t none := by
+  intro c t htr hrun
+  rcases c with ⟨s, L, h⟩
+  simp only [trap1507, Bool.and_eq_true, Bool.not_eq_true', Nat.ble_eq] at htr
+  rcases htr with ⟨⟨⟨rfl, hh3⟩, hh_lim⟩, hzf⟩
+  have hlt16 : h < 2 ^ 16 := by norm_num; omega
+  rw [V11SoundTest.beq_eq_decide, zhFastAux_eq 16 h hlt16] at hzf
+  have hz0 : zh h = 0 := of_decide_eq_true hzf
+  have hpow := eq_two_pow_sub_one_of_zh_zero h hz0
+  have hbl2 : 2 ≤ bl h := by
+    by_contra hlt2
+    have : bl h = 0 ∨ bl h = 1 := by omega
+    rcases this with hb0 | hb1
+    · rw [hb0] at hpow; omega
+    · rw [hb1] at hpow; omega
+  obtain ⟨k₁, es₁, eh₁, hsub₁, _⟩ := runs_none_decomp t hrun
+  rw [hpow] at hsub₁
+  exact no_subRun_1507_all_ones k₁ (bl h) hbl2 es₁ eh₁ hsub₁
+
+def R1507 (b : ℕ) : ℕ := 2 * b * b + 6 * b + 7
+
+lemma subRun_1507_inv :
+    ∀ k : ℕ, ∀ s : Bool, ∀ h : ℕ, ∀ es : Bool, ∀ eh : ℕ,
+      SubRun 1507 s h k es eh →
+        1 ≤ eh ∧ zh eh ≤ zh h ∧ bl eh ≤ 2 * bl h + 1 ∧
+        (1 ≤ zh eh → bl eh = bl h ∧ zh eh ≤ zh h - 1 ∧ k ≤ 2 * bl h * (zh h - zh eh)) ∧
+        (zh eh = 0 → k ≤ R1507 (bl h) * zh h + R1507 (bl h)) := by
+  intro k
+  induction k using Nat.strong_induction_on with
+  | h k ih =>
+    intro s h es eh hsub
+    cases s
+    · -- s = false (state A)
+      have hinv := subRun_invF hsub
+      by_cases hev : h % 2 = 0
+      · have htb : Nat.testBit h 0 = false := by rw [testBit_zero_eq]; exact decide_eq_false (by omega)
+        have hd : decodeStepFast 1507 false false = (true, true, true) := by decide
+        rw [htb, hd] at hinv
+        simp only [↓reduceIte] at hinv
+        rcases hinv with ⟨rfl, rfl, rfl⟩
+        have hval : 2 * (h / 2) + true.toNat = h + 1 := by simp; omega
+        rw [hval]
+        by_cases h0 : h = 0
+        · subst h0
+          simp only [Nat.zero_add, bl_1, zh_1, bl_zero, zh_zero, R1507]
+          exact ⟨by decide, le_rfl, by decide, by intro hb; omega, by intro _; decide⟩
+        · obtain ⟨q, rfl⟩ : ∃ q, h = 2 * q := ⟨h / 2, by omega⟩
+          have hq : 1 ≤ q := by omega
+          have hbl_eq : bl (2 * q + 1) = bl (2 * q) := by rw [bl_odd, bl_even_pos hq]
+          have hzh_eq : zh (2 * q + 1) = zh (2 * q) - 1 := by rw [zh_odd, zh_even_pos hq]; omega
+          have hzh_pos : 1 ≤ zh (2 * q) := by rw [zh_even_pos hq]; omega
+          have hbl_pos : 1 ≤ bl (2 * q) := by rw [bl_even_pos hq]; omega
+          refine ⟨by omega, by omega, by omega, ?_, ?_⟩
+          · intro hzo
+            refine ⟨hbl_eq, hzh_eq.le, ?_⟩
+            have hd1 : zh (2 * q) - zh (2 * q + 1) = 1 := by omega
+            rw [hd1]; omega
+          · intro _; unfold R1507; omega
+      · -- h = 2 * q + 1
+        obtain ⟨q, rfl⟩ : ∃ q, h = 2 * q + 1 := ⟨h / 2, by omega⟩
+        by_cases hq0 : q = 0
+        · subst hq0
+          have hev1 : evalSubFuel 10 1507 false 1 = some (7, false, 7) := rfl
+          obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub (evalSubFuel_sound 10 1507 false 1 7 false 7 hev1)
+          simp only [Nat.mul_zero, Nat.zero_add, bl_7, zh_7, bl_1, zh_1, R1507]
+          exact ⟨by decide, le_rfl, by decide, by intro hb; omega, by intro _; decide⟩
+        · have hq_pos : 1 ≤ q := by omega
+          have htb : Nat.testBit (2 * q + 1) 0 = true := by rw [testBit_zero_eq]; exact decide_eq_true (by omega)
+          have hd : decodeStepFast 1507 false true = (false, true, false) := by decide
+          rw [htb, hd, show (2 * q + 1) / 2 = q by omega] at hinv
+          simp only [Bool.false_eq_true, ↓reduceIte, Bool.toNat_true] at hinv
+          obtain ⟨k₁, es₁, eh₁, k₂, rfl, hsub₁, hsub₂⟩ := hinv
+          have hk1_pos := subRun_pos hsub₁
+          have hk2_pos := subRun_pos hsub₂
+          obtain ⟨heh1_pos, hzh1_le, hbl1_le, h1_pos, h1_zero⟩ := ih k₁ (by omega) false q es₁ eh₁ hsub₁
+          obtain ⟨heh_pos, hzh2_le, hbl2_le, h2_pos, h2_zero⟩ := ih k₂ (by omega) es₁ (2 * eh₁ + 1) es eh hsub₂
+          rw [zh_odd] at hzh2_le h2_pos h2_zero
+          have hb_eq : bl (2 * q + 1) = bl q + 1 := bl_odd q
+          have hz_eq : zh (2 * q + 1) = zh q := zh_odd q
+          rw [hb_eq, hz_eq]
+          have hblq_pos : 1 ≤ bl q := bl_pos_iff.mpr hq_pos
+          cases es₁
+          · have hz1_pos : 1 ≤ zh eh₁ := by
+              by_contra hz1_0
+              have hz0 : zh (2 * eh₁ + 1) = 0 := by rw [zh_odd]; omega
+              have hp := eq_two_pow_sub_one_of_zh_zero (2 * eh₁ + 1) hz0
+              have hbm2 : 2 ≤ bl (2 * eh₁ + 1) := by
+                rw [bl_odd]; have := bl_pos_iff.mpr heh1_pos; omega
+              rw [hp] at hsub₂
+              exact no_subRun_1507_all_ones k₂ (bl (2 * eh₁ + 1)) hbm2 es eh hsub₂
+            obtain ⟨hbl1_eq, hzh1_dec, hk1_lin⟩ := h1_pos hz1_pos
+            have hbl_arg2 : bl (2 * eh₁ + 1) = bl q + 1 := by rw [bl_odd, hbl1_eq]
+            rw [hbl_arg2] at hbl2_le h2_pos h2_zero
+            refine ⟨heh_pos, by omega, hbl2_le, ?_, ?_⟩
+            · intro hzo
+              obtain ⟨hbl2_eq, hzh2_dec, hk2_lin⟩ := h2_pos hzo
+              refine ⟨hbl2_eq, by omega, ?_⟩
+              have hd_pos : 1 ≤ zh q - zh eh₁ := by omega
+              have hstep1 : 1 + 2 * bl q * (zh q - zh eh₁) ≤ 2 * (bl q + 1) * (zh q - zh eh₁) := by
+                have hexp : 2 * (bl q + 1) * (zh q - zh eh₁) =
+                    2 * bl q * (zh q - zh eh₁) + 2 * (zh q - zh eh₁) := by ring
+                omega
+              have hsum : 2 * (bl q + 1) * (zh q - zh eh₁) + 2 * (bl q + 1) * (zh eh₁ - zh eh) =
+                  2 * (bl q + 1) * (zh q - zh eh) := by
+                have h_sub : (zh q - zh eh₁) + (zh eh₁ - zh eh) = zh q - zh eh := by omega
+                rw [← Nat.mul_add, h_sub]
+              omega
+            · intro hzo0
+              have hk2_z := h2_zero hzo0
+              have hd_pos : 1 ≤ zh q - zh eh₁ := by omega
+              have hR_ge : 1 + 2 * bl q ≤ R1507 (bl q + 1) := by unfold R1507; omega
+              have hstep1 : 1 + 2 * bl q * (zh q - zh eh₁) ≤ R1507 (bl q + 1) * (zh q - zh eh₁) := by
+                have hm := Nat.mul_le_mul_right (zh q - zh eh₁) hR_ge
+                have h1 : 1 + 2 * bl q * (zh q - zh eh₁) ≤ (1 + 2 * bl q) * (zh q - zh eh₁) := by
+                  rw [Nat.add_mul, Nat.one_mul]; omega
+                omega
+              have hsum : R1507 (bl q + 1) * (zh q - zh eh₁) + R1507 (bl q + 1) * zh eh₁ =
+                  R1507 (bl q + 1) * zh q := by
+                have h_sub : (zh q - zh eh₁) + zh eh₁ = zh q := by omega
+                rw [← Nat.mul_add, h_sub]
+              omega
+          · have hb_lem2 := subRun_1507_3555_B (Or.inl rfl) (2 * eh₁ + 1)
+            have hbl_out : bl eh ≤ 2 * (bl q + 1) + 1 := by
+              by_cases hz1_0 : zh eh₁ = 0
+              · have hb2 := hb_lem2.1 (by rw [zh_odd]; exact hz1_0)
+                obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub₂ hb2
+                rw [(bl_zh_two_pow_sub_one (bl (2 * eh₁ + 1) + 1)).1, bl_odd]; omega
+              · obtain ⟨_, _, _, hs2, _, _, hbl2_b, _⟩ := hb_lem2.2 (by rw [zh_odd]; omega)
+                obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub₂ hs2
+                rw [hbl2_b, bl_odd]; omega
+            refine ⟨heh_pos, by omega, hbl_out, ?_, ?_⟩
+            · intro hzo
+              have hz1_ge2 : 2 ≤ zh eh₁ := by
+                by_cases hz1_0 : zh eh₁ = 0
+                · obtain ⟨_, _, rfl⟩ := subRun_det hsub₂ (hb_lem2.1 (by rw [zh_odd]; exact hz1_0))
+                  rw [(bl_zh_two_pow_sub_one _).2] at hzo; omega
+                · obtain ⟨_, _, _, hs2, _, _, _, hzh2_b⟩ := hb_lem2.2 (by rw [zh_odd]; omega)
+                  obtain ⟨_, _, rfl⟩ := subRun_det hsub₂ hs2
+                  rw [zh_odd] at hzh2_b; omega
+              obtain ⟨hbl1_eq, hzh1_dec, hk1_lin⟩ := h1_pos (by omega)
+              obtain ⟨k2', es2', eh2', hs2, hk2_b, _, hbl2_b, hzh2_b⟩ := hb_lem2.2 (by rw [zh_odd]; omega)
+              obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub₂ hs2
+              rw [bl_odd, hbl1_eq] at hbl2_b hk2_b
+              rw [zh_odd] at hzh2_b
+              refine ⟨hbl2_b, by omega, ?_⟩
+              have hexp : 2 * (bl q + 1) * (zh q - zh eh) =
+                  2 * (bl q + 1) * (zh q - zh eh₁) + 2 * (bl q + 1) := by
+                have h_sub : (zh q - zh eh₁) + 1 = zh q - zh eh := by omega
+                calc 2 * (bl q + 1) * (zh q - zh eh)
+                    = 2 * (bl q + 1) * ((zh q - zh eh₁) + 1) := by rw [h_sub]
+                  _ = 2 * (bl q + 1) * (zh q - zh eh₁) + 2 * (bl q + 1) := by ring
+              have hm : 2 * bl q * (zh q - zh eh₁) ≤ 2 * (bl q + 1) * (zh q - zh eh₁) :=
+                Nat.mul_le_mul_right _ (by omega)
+              omega
+            · intro hzo0
+              by_cases hz1_0 : zh eh₁ = 0
+              · have hk1_z := h1_zero hz1_0
+                obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub₂ (hb_lem2.1 (by rw [zh_odd]; exact hz1_0))
+                have hbl_a2 : bl (2 * eh₁ + 1) ≤ 2 * bl q + 2 := by rw [bl_odd]; omega
+                have hR_le : R1507 (bl q) ≤ R1507 (bl q + 1) := by
+                  unfold R1507
+                  have hexp : 2 * (bl q + 1) * (bl q + 1) + 6 * (bl q + 1) + 7 =
+                      (2 * bl q * bl q + 6 * bl q + 7) + (4 * bl q + 8) := by ring
+                  omega
+                have hR_mul : R1507 (bl q) * zh q ≤ R1507 (bl q + 1) * zh q := Nat.mul_le_mul_right _ hR_le
+                have hR_step : 1 + R1507 (bl q) + (2 * (2 * bl q + 2) + 1) ≤ R1507 (bl q + 1) := by
+                  unfold R1507
+                  have hexp : 2 * (bl q + 1) * (bl q + 1) + 6 * (bl q + 1) + 7 =
+                      (2 * bl q * bl q + 6 * bl q + 7) + (4 * bl q + 8) := by ring
+                  omega
+                omega
+              · obtain ⟨hbl1_eq, hzh1_dec, hk1_lin⟩ := h1_pos (by omega)
+                obtain ⟨k2', es2', eh2', hs2, hk2_b, _, _, hzh2_b⟩ := hb_lem2.2 (by rw [zh_odd]; omega)
+                obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub₂ hs2
+                rw [bl_odd, hbl1_eq] at hk2_b
+                rw [zh_odd] at hzh2_b
+                have hz1_eq1 : zh eh₁ = 1 := by omega
+                rw [hz1_eq1] at hk1_lin
+                have hR_ge : 2 * bl q ≤ R1507 (bl q + 1) := by unfold R1507; omega
+                have hm : 2 * bl q * (zh q - 1) ≤ R1507 (bl q + 1) * (zh q - 1) :=
+                  Nat.mul_le_mul_right _ hR_ge
+                have hR_2b : 2 * (bl q + 1) ≤ R1507 (bl q + 1) := by unfold R1507; omega
+                have hsum : R1507 (bl q + 1) * (zh q - 1) + R1507 (bl q + 1) = R1507 (bl q + 1) * zh q := by
+                  have hs_z : zh q - 1 + 1 = zh q := by omega
+                  calc R1507 (bl q + 1) * (zh q - 1) + R1507 (bl q + 1)
+                      = R1507 (bl q + 1) * (zh q - 1 + 1) := by ring
+                    _ = R1507 (bl q + 1) * zh q := by rw [hs_z]
+                omega
+    · -- s = true (state B)
+      have hb_lem := subRun_1507_3555_B (Or.inl rfl) h
+      by_cases hz0 : zh h = 0
+      · obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub (hb_lem.1 hz0)
+        rw [(bl_zh_two_pow_sub_one (bl h + 1)).1, (bl_zh_two_pow_sub_one (bl h + 1)).2, hz0]
+        have hp1 : 1 ≤ 2 ^ (bl h + 1) := Nat.one_le_pow _ 2 (by decide)
+        refine ⟨by omega, le_rfl, by omega, by intro hbad; omega, ?_⟩
+        intro _; unfold R1507; omega
+      · obtain ⟨k', es', eh', hs', hk', heh_pos, hbl_eq, hzh_eq⟩ := hb_lem.2 (by omega)
+        obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub hs'
+        refine ⟨heh_pos, by omega, by omega, ?_, ?_⟩
+        · intro _
+          have hd1 : zh h - zh eh = 1 := by omega
+          rw [hd1]; exact ⟨hbl_eq, by omega, by omega⟩
+        · intro _; unfold R1507; omega
+
+set_option maxHeartbeats 1000000 in
+lemma ok_small8_1507 : checkSmallN8 1507 trap1507 = true := rfl
+
+lemma cubic_1507_le_exp : ∀ j : ℕ, (2 * (j + 9) * (j + 9) + 6 * (j + 9) + 7) * (j + 9) + 3 ≤ 2 ^ (j + 11) := by
+  intro j
+  induction j with
+  | zero => decide
+  | succ j ih =>
+    have hquad : ∀ m : ℕ, 6 * m * m + 126 * m + 663 ≤ 2 ^ (m + 11) := by
+      intro m; induction m with
+      | zero => decide
+      | succ m ihm =>
+        have hlin : ∀ t : ℕ, 12 * t + 132 ≤ 2 ^ (t + 11) := by
+          intro t; induction t with
+          | zero => decide
+          | succ t iht => rw [show t + 1 + 11 = (t + 11) + 1 by omega, Nat.pow_succ]; omega
+        have hl := hlin m
+        have hexp : 6 * (m + 1) * (m + 1) + 126 * (m + 1) + 663 =
+            (6 * m * m + 126 * m + 663) + (12 * m + 132) := by ring
+        rw [hexp, show m + 1 + 11 = (m + 11) + 1 by omega, Nat.pow_succ]; omega
+    have hq := hquad j
+    have hexp : (2 * (j + 1 + 9) * (j + 1 + 9) + 6 * (j + 1 + 9) + 7) * (j + 1 + 9) + 3 =
+        ((2 * (j + 9) * (j + 9) + 6 * (j + 9) + 7) * (j + 9) + 3) + (6 * j * j + 126 * j + 663) := by ring
+    rw [hexp, show j + 1 + 11 = (j + 11) + 1 by omega, Nat.pow_succ]; omega
+
+lemma bound_1507 {n input k : ℕ} (hn : 0 < n) (hinp : input < 2 ^ n)
+    (hrun : Runs 1507 ⟨false, [], input⟩ k none) :
+    k ≤ targetBound n := by
+  by_cases hn8 : n ≤ 8
+  · exact checkSmallN8_sound trap1507_sound ok_small8_1507 hn hn8 hinp hrun
+  · obtain ⟨es, eh, hsub⟩ := runs_none_to_subRun hrun
+    obtain ⟨_, _, _, h_pos, h_zero⟩ := subRun_1507_inv k false input es eh hsub
+    have hbl : bl input ≤ n := bl_le_of_lt_pow n input hinp
+    have hzh : zh input ≤ n - 1 := by
+      by_cases hi0 : input = 0
+      · subst hi0; simp
+      · have := zh_lt_bl (by omega : 1 ≤ input); omega
+    have hk_cub : k ≤ R1507 n * n := by
+      have hR_le : R1507 (bl input) ≤ R1507 n := by
+        unfold R1507
+        have := Nat.mul_le_mul hbl hbl
+        have : 2 * (bl input * bl input) ≤ 2 * (n * n) := Nat.mul_le_mul_left 2 this
+        have e1 : 2 * bl input * bl input = 2 * (bl input * bl input) := by ring
+        have e2 : 2 * n * n = 2 * (n * n) := by ring
+        omega
+      by_cases hzo : zh eh = 0
+      · have hk0 := h_zero hzo
+        have hm1 : R1507 (bl input) * zh input ≤ R1507 n * (n - 1) := Nat.mul_le_mul hR_le hzh
+        have heq : R1507 n * (n - 1) + R1507 n = R1507 n * n := by
+          have hs : n - 1 + 1 = n := by omega
+          calc R1507 n * (n - 1) + R1507 n = R1507 n * (n - 1 + 1) := by ring
+            _ = R1507 n * n := by rw [hs]
+        omega
+      · obtain ⟨_, _, hk1⟩ := h_pos (by omega)
+        have h2n_le : 2 * bl input ≤ R1507 n := by unfold R1507; omega
+        have hd_le : zh input - zh eh ≤ n := by omega
+        exact le_trans hk1 (Nat.mul_le_mul h2n_le hd_le)
+    unfold targetBound
+    have hnlt5 : ¬ (n < 5) := by omega
+    simp only [hnlt5, ↓reduceIte]
+    obtain ⟨j, rfl⟩ : ∃ j, n = j + 9 := ⟨n - 9, by omega⟩
+    have hdom := cubic_1507_le_exp j
+    unfold R1507 at hk_cub
+    rw [show j + 9 + 2 = j + 11 by omega]; omega
+
+-- ============================================================================
+-- Part 5: Quadruple [2183, 2246, 2242, 2439] (Unified Parameterized Proof!)
+-- ============================================================================
+
+structure QuadSpec (r : ℕ) (eso ns0 : Bool) : Prop where
+  out_eso : decodeStepFast r eso false = (eso, true, true)
+  in_neso : decodeStepFast r (!eso) false = (ns0, true, false)
+  in_f1 : decodeStepFast r false true = (true, false, false)
+  in_t1 : decodeStepFast r true true = (false, false, false)
+  base_neso0 : ∀ k es eh, SubRun r (!eso) 0 k es eh → es = eso ∧ eh = 7 ∧ k = 7
+
+lemma quad_2183 : QuadSpec 2183 true false where
+  out_eso := by decide
+  in_neso := by decide
+  in_f1 := by decide
+  in_t1 := by decide
+  base_neso0 := by
+    have hno : ∀ k : ℕ, ∀ es eh, ¬ SubRun 2183 false 0 k es eh := by
+      intro k
+      induction k using Nat.strong_induction_on with
+      | h k ih =>
+        intro es eh hsub
+        have hinv := subRun_invF hsub
+        have hd : decodeStepFast 2183 false false = (false, true, false) := by decide
+        rw [show Nat.testBit 0 0 = false by rfl, hd] at hinv
+        simp only [Bool.false_eq_true, ↓reduceIte, Nat.zero_div] at hinv
+        obtain ⟨k₁, es₁, eh₁, k₂, rfl, hsub₁, hsub₂⟩ := hinv
+        have := subRun_pos hsub₂
+        exact ih k₁ (by omega) es₁ eh₁ hsub₁
+    intro k es eh hsub
+    exact False.elim (hno k es eh (by simpa using hsub))
+
+lemma quad_2246 : QuadSpec 2246 false true where
+  out_eso := by decide
+  in_neso := by decide
+  in_f1 := by decide
+  in_t1 := by decide
+  base_neso0 := by
+    have hno : ∀ k : ℕ, ∀ es eh, ¬ SubRun 2246 true 0 k es eh := by
+      intro k
+      induction k using Nat.strong_induction_on with
+      | h k ih =>
+        intro es eh hsub
+        have hinv := subRun_invF hsub
+        have hd : decodeStepFast 2246 true false = (true, true, false) := by decide
+        rw [show Nat.testBit 0 0 = false by rfl, hd] at hinv
+        simp only [Bool.false_eq_true, ↓reduceIte, Nat.zero_div] at hinv
+        obtain ⟨k₁, es₁, eh₁, k₂, rfl, hsub₁, hsub₂⟩ := hinv
+        have := subRun_pos hsub₂
+        exact ih k₁ (by omega) es₁ eh₁ hsub₁
+    intro k es eh hsub
+    exact False.elim (hno k es eh (by simpa using hsub))
+
+lemma quad_2242 : QuadSpec 2242 false false where
+  out_eso := by decide
+  in_neso := by decide
+  in_f1 := by decide
+  in_t1 := by decide
+  base_neso0 := by
+    intro k es eh hsub
+    have hev : evalSubFuel 10 2242 true 0 = some (7, false, 7) := rfl
+    obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub (evalSubFuel_sound 10 2242 true 0 7 false 7 hev)
+    exact ⟨rfl, rfl, rfl⟩
+
+lemma quad_2439 : QuadSpec 2439 true true where
+  out_eso := by decide
+  in_neso := by decide
+  in_f1 := by decide
+  in_t1 := by decide
+  base_neso0 := by
+    intro k es eh hsub
+    have hev : evalSubFuel 10 2439 false 0 = some (7, true, 7) := rfl
+    obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub (evalSubFuel_sound 10 2439 false 0 7 true 7 hev)
+    exact ⟨rfl, rfl, rfl⟩
+
+def phiQ (x : ℕ) : ℕ := bl x + 7 * zh x
+
+lemma quad_subRun_inv {r : ℕ} {eso ns0 : Bool} (hq_spec : QuadSpec r eso ns0) :
+    ∀ k : ℕ, ∀ s : Bool, ∀ h : ℕ, ∀ es : Bool, ∀ eh : ℕ,
+      SubRun r s h k es eh →
+        es = eso ∧ 1 ≤ eh ∧
+        (zh h = 0 → zh eh = 0 ∧ bl eh ≤ bl h + 3 ∧ k ≤ 2 * bl h + 7) ∧
+        (1 ≤ zh h → zh eh ≤ zh h - 1 ∧ phiQ eh ≤ phiQ h ∧
+          k ≤ (2 * phiQ h + 25) * (zh h - zh eh) + 2 * bl h + 7) := by
+  intro k
+  induction k using Nat.strong_induction_on with
+  | h k ih =>
+    intro s h es eh hsub
+    have hout_even : ∀ q : ℕ, SubRun r eso (2 * q) 1 eso (2 * q + 1) := by
+      intro q
+      have htb : Nat.testBit (2 * q) 0 = false := by rw [testBit_zero_eq]; exact decide_eq_false (by omega)
+      have hv : 2 * (2 * q / 2) + true.toNat = 2 * q + 1 := by simp
+      have hs := subRun_outF (h := 2 * q) (by rw [htb]; exact hq_spec.out_eso)
+      rw [hv] at hs; exact hs
+    by_cases hev : h % 2 = 0
+    · obtain ⟨q, rfl⟩ : ∃ q, h = 2 * q := ⟨h / 2, by omega⟩
+      by_cases hs_eso : s = eso
+      · subst hs_eso
+        obtain ⟨rfl, rfl, rfl⟩ := subRun_det hsub (hout_even q)
+        refine ⟨rfl, by omega, ?_, ?_⟩
+        · intro hz0
+          by_cases hq0 : q = 0
+          · subst hq0
+            simp only [Nat.mul_zero, Nat.zero_add, bl_1, zh_1, bl_zero]
+            exact ⟨trivial, by decide, by decide⟩
+          · rw [zh_even_pos (by omega)] at hz0; omega
+        · intro hz1
+          have hq : 1 ≤ q := by
+            rcases Nat.eq_zero_or_pos q with rfl | hqp
+            · simp at hz1
+            · exact hqp
+          have hbl_eq : bl (2 * q + 1) = bl (2 * q) := by rw [bl_odd, bl_even_pos hq]
+          have hzh_eq : zh (2 * q + 1) = zh (2 * q) - 1 := by rw [zh_odd, zh_even_pos hq]; omega
+          refine ⟨hzh_eq.le, ?_, by omega⟩
+          unfold phiQ; omega
+      · have hs_neso : s = !eso := by cases s <;> cases eso <;> simp_all
+        subst hs_neso
+        by_cases hq0 : q = 0
+        · subst hq0
+          obtain ⟨rfl, rfl, rfl⟩ := hq_spec.base_neso0 k es eh (by simpa using hsub)
+          simp only [Nat.mul_zero, bl_7, zh_7, bl_zero, zh_zero]
+          exact ⟨trivial, by decide, fun _ => ⟨trivial, by decide, by decide⟩, fun hb => by omega⟩
+        · have hq_pos : 1 ≤ q := by omega
+          have hinv := subRun_invF hsub
+          have htb : Nat.testBit (2 * q) 0 = false := by rw [testBit_zero_eq]; exact decide_eq_false (by omega)
+          rw [htb, hq_spec.in_neso, show 2 * q / 2 = q by omega] at hinv
+          simp only [Bool.false_eq_true, ↓reduceIte, Bool.toNat_true] at hinv
+          obtain ⟨k₁, es₁, eh₁, k₂, rfl, hsub₁, hsub₂⟩ := hinv
+          have hk1_pos := subRun_pos hsub₁
+          have hk2_pos := subRun_pos hsub₂
+          obtain ⟨hes1_eq, heh1_pos, h1_z0, h1_z1⟩ := ih k₁ (by omega) ns0 q es₁ eh₁ hsub₁
+          rw [hes1_eq] at hsub₂
+          obtain ⟨hes_eq, heh_pos, h2_z0, h2_z1⟩ := ih k₂ (by omega) eso (2 * eh₁ + 1) es eh hsub₂
+          have hzh_h : zh (2 * q) = zh q + 1 := zh_even_pos hq_pos
+          have hbl_h : bl (2 * q) = bl q + 1 := bl_even_pos hq_pos
+          have hphi_h : phiQ (2 * q) = phiQ q + 8 := by unfold phiQ; omega
+          refine ⟨hes_eq, heh_pos, by intro hz0; omega, ?_⟩
+          intro _
+          by_cases hzq0 : zh q = 0
+          · obtain ⟨hz1_0, hbl1, hk1⟩ := h1_z0 hzq0
+            have hza2 : zh (2 * eh₁ + 1) = 0 := by rw [zh_odd]; exact hz1_0
+            obtain ⟨hz2_0, hbl2, hk2⟩ := h2_z0 hza2
+            rw [bl_odd] at hbl2 hk2
+            refine ⟨by omega, ?_, ?_⟩
+            · unfold phiQ at hphi_h ⊢; omega
+            · have hd1 : zh (2 * q) - zh eh = 1 := by omega
+              rw [hd1]; unfold phiQ at hphi_h ⊢; omega
+          · obtain ⟨hzh1_dec, hphi1_le, hk1⟩ := h1_z1 (by omega)
+            have hphi_a2 : phiQ (2 * eh₁ + 1) = phiQ eh₁ + 1 := by
+              unfold phiQ; rw [bl_odd, zh_odd]; omega
+            have hbl_a2_le : bl (2 * eh₁ + 1) ≤ phiQ (2 * q) - 7 := by
+              have : bl (2 * eh₁ + 1) ≤ phiQ (2 * eh₁ + 1) := by unfold phiQ; omega
+              omega
+            by_cases hza2 : zh eh₁ = 0
+            · obtain ⟨hz2_0, hbl2, hk2⟩ := h2_z0 (by rw [zh_odd]; exact hza2)
+              refine ⟨by omega, ?_, ?_⟩
+              · have hp2 : phiQ eh = bl eh := by unfold phiQ; rw [hz2_0]; omega
+                omega
+              · have hm1 : (2 * phiQ q + 25) * (zh q - 0) ≤ (2 * phiQ (2 * q) + 25) * zh q :=
+                  Nat.mul_le_mul_right _ (by omega)
+                have hexp : (2 * phiQ (2 * q) + 25) * (zh q + 1) =
+                    (2 * phiQ (2 * q) + 25) * zh q + (2 * phiQ (2 * q) + 25) := by ring
+                rw [hza2] at hk1
+                rw [hz2_0, hzh_h, Nat.sub_zero, hexp]
+                omega
+            · obtain ⟨hzh2_dec, hphi2_le, hk2⟩ := h2_z1 (by rw [zh_odd]; omega)
+              rw [zh_odd] at hzh2_dec hk2
+              refine ⟨by omega, by omega, ?_⟩
+              have hm1 : (2 * phiQ q + 25) * (zh q - zh eh₁) ≤ (2 * phiQ (2 * q) + 25) * (zh q - zh eh₁) :=
+                Nat.mul_le_mul_right _ (by omega)
+              have hm2 : (2 * phiQ (2 * eh₁ + 1) + 25) * (zh eh₁ - zh eh) ≤
+                  (2 * phiQ (2 * q) + 25) * (zh eh₁ - zh eh) :=
+                Nat.mul_le_mul_right _ (by omega)
+              have hsplit : zh (2 * q) - zh eh = (zh q - zh eh₁) + (zh eh₁ - zh eh) + 1 := by omega
+              have hexp : (2 * phiQ (2 * q) + 25) * ((zh q - zh eh₁) + (zh eh₁ - zh eh) + 1) =
+                  (2 * phiQ (2 * q) + 25) * (zh q - zh eh₁) +
+                  (2 * phiQ (2 * q) + 25) * (zh eh₁ - zh eh) +
+                  (2 * phiQ (2 * q) + 25) := by ring
+              rw [hsplit, hexp]
+              omega
+    · obtain ⟨q, rfl⟩ : ∃ q, h = 2 * q + 1 := ⟨h / 2, by omega⟩
+      have hinv := subRun_invF hsub
+      have htb : Nat.testBit (2 * q + 1) 0 = true := by rw [testBit_zero_eq]; exact decide_eq_true (by omega)
+      have hd_s1 : decodeStepFast r s true = (!s, false, false) := by
+        cases s
+        · exact hq_spec.in_f1
+        · exact hq_spec.in_t1
+      rw [htb, hd_s1, show (2 * q + 1) / 2 = q by omega] at hinv
+      simp only [Bool.false_eq_true, ↓reduceIte, Bool.toNat_false, Nat.add_zero] at hinv
+      obtain ⟨k₁, es₁, eh₁, k₂, rfl, hsub₁, hsub₂⟩ := hinv
+      have hk1_pos := subRun_pos hsub₁
+      have hk2_pos := subRun_pos hsub₂
+      obtain ⟨hes1_eq, heh1_pos, h1_z0, h1_z1⟩ := ih k₁ (by omega) (!s) q es₁ eh₁ hsub₁
+      rw [hes1_eq] at hsub₂
+      obtain ⟨rfl, hes_eq, rfl⟩ := subRun_det hsub₂ (hout_even eh₁)
+      rw [bl_odd, zh_odd, bl_odd, zh_odd]
+      refine ⟨hes_eq, by omega, ?_, ?_⟩
+      · intro hz0
+        obtain ⟨hz1_0, hbl1, hk1⟩ := h1_z0 hz0
+        exact ⟨hz1_0, by omega, by omega⟩
+      · intro hz1
+        obtain ⟨hzh1_dec, hphi1_le, hk1⟩ := h1_z1 hz1
+        have hphi_eq1 : phiQ (2 * eh₁ + 1) = phiQ eh₁ + 1 := by unfold phiQ; rw [bl_odd, zh_odd]; omega
+        have hphi_eqq : phiQ (2 * q + 1) = phiQ q + 1 := by unfold phiQ; rw [bl_odd, zh_odd]; omega
+        refine ⟨hzh1_dec, by omega, ?_⟩
+        have hm1 : (2 * phiQ q + 25) * (zh q - zh eh₁) ≤ (2 * phiQ (2 * q + 1) + 25) * (zh q - zh eh₁) :=
+          Nat.mul_le_mul_right _ (by omega)
+        omega
+
+lemma quad_poly_le_exp : ∀ j : ℕ, (16 * (j + 9) + 11) * (j + 8) + 2 * (j + 9) + 7 + 3 ≤ 2 ^ (j + 11) := by
+  intro j
+  induction j with
+  | zero => decide
+  | succ j ih =>
+    have hlin : ∀ m : ℕ, 32 * m + 301 ≤ 2 ^ (m + 11) := by
+      intro m; induction m with
+      | zero => decide
+      | succ m ihm => rw [show m + 1 + 11 = (m + 11) + 1 by omega, Nat.pow_succ]; omega
+    have hl := hlin j
+    have hexp : (16 * (j + 1 + 9) + 11) * (j + 1 + 8) + 2 * (j + 1 + 9) + 7 + 3 =
+        ((16 * (j + 9) + 11) * (j + 8) + 2 * (j + 9) + 7 + 3) + (32 * j + 301) := by ring
+    rw [hexp, show j + 1 + 11 = (j + 11) + 1 by omega, Nat.pow_succ]; omega
+
+lemma quad_bound_n9 {r : ℕ} {eso ns0 : Bool} (hq : QuadSpec r eso ns0)
+    {n input k : ℕ} (hn9 : 9 ≤ n) (hinp : input < 2 ^ n)
+    (hrun : Runs r ⟨false, [], input⟩ k none) :
+    k ≤ targetBound n := by
+  obtain ⟨es, eh, hsub⟩ := runs_none_to_subRun hrun
+  obtain ⟨_, _, hz0_b, hz1_b⟩ := quad_subRun_inv hq k false input es eh hsub
+  have hbl : bl input ≤ n := bl_le_of_lt_pow n input hinp
+  have hk_le : k ≤ (16 * n + 11) * (n - 1) + 2 * n + 7 := by
+    by_cases hz0 : zh input = 0
+    · obtain ⟨_, _, hk0⟩ := hz0_b hz0; omega
+    · obtain ⟨_, _, hk1⟩ := hz1_b (by omega)
+      have hinp_pos : 1 ≤ input := by
+        rcases Nat.eq_zero_or_pos input with rfl | hip
+        · simp at hz0
+        · exact hip
+      have hzh : zh input ≤ n - 1 := by have := zh_lt_bl hinp_pos; omega
+      have hphi_le : 2 * phiQ input + 25 ≤ 16 * n + 11 := by unfold phiQ; omega
+      have hd_le : zh input - zh eh ≤ n - 1 := by omega
+      have hm := Nat.mul_le_mul hphi_le hd_le
+      omega
+  unfold targetBound
+  have hnlt5 : ¬ (n < 5) := by omega
+  simp only [hnlt5, ↓reduceIte]
+  obtain ⟨j, rfl⟩ : ∃ j, n = j + 9 := ⟨n - 9, by omega⟩
+  have hdom := quad_poly_le_exp j
+  simp only [show j + 9 - 1 = j + 8 by omega, show j + 9 + 2 = j + 11 by omega] at hk_le ⊢
+  omega
+
+def trap2183 (c : Config) : Bool := (!c.stateB) && Nat.beq c.high 0
+def trap2246 (c : Config) : Bool := c.stateB && Nat.beq c.high 0
+def trapNone (_ : Config) : Bool := false
+
+lemma trap2183_sound : ∀ c t, trap2183 c = true → ¬ Runs 2183 c t none := by
+  intro c
+  have h0 : ∀ t : ℕ, ∀ L : List Bool, ¬ Runs 2183 ⟨false, L, 0⟩ t none := by
+    intro t; induction t with
+    | zero => intro L hr; have := runs_pos hr; omega
+    | succ t ih =>
+      intro L hr
+      have hd : decodeStepFast 2183 false (Nat.testBit 0 0) = (false, true, false) := by decide
+      have hs : step 2183 ⟨false, L, 0⟩ = some ⟨false, true :: L, 0⟩ := by
+        rw [step_eq_decodeFast, hd]; rfl
+      obtain ⟨t', heq, hrt⟩ := runs_of_step_some_none hs hr
+      have ht_eq : t' = t := by omega
+      exact ih (true :: L) (ht_eq ▸ hrt)
+  intro t htr hrun
+  rcases c with ⟨s, L, h⟩
+  simp only [trap2183, Bool.and_eq_true, Bool.not_eq_true', V11SoundTest.beq_eq_decide] at htr
+  rcases htr with ⟨rfl, hh⟩
+  have rfl_h : h = 0 := of_decide_eq_true hh
+  subst rfl_h
+  exact h0 t L hrun
+
+lemma trap2246_sound : ∀ c t, trap2246 c = true → ¬ Runs 2246 c t none := by
+  intro c
+  have h0 : ∀ t : ℕ, ∀ L : List Bool, ¬ Runs 2246 ⟨true, L, 0⟩ t none := by
+    intro t; induction t with
+    | zero => intro L hr; have := runs_pos hr; omega
+    | succ t ih =>
+      intro L hr
+      have hd : decodeStepFast 2246 true (Nat.testBit 0 0) = (true, true, false) := by decide
+      have hs : step 2246 ⟨true, L, 0⟩ = some ⟨true, true :: L, 0⟩ := by
+        rw [step_eq_decodeFast, hd]; rfl
+      obtain ⟨t', heq, hrt⟩ := runs_of_step_some_none hs hr
+      have ht_eq : t' = t := by omega
+      exact ih (true :: L) (ht_eq ▸ hrt)
+  intro t htr hrun
+  rcases c with ⟨s, L, h⟩
+  simp only [trap2246, Bool.and_eq_true, V11SoundTest.beq_eq_decide] at htr
+  rcases htr with ⟨rfl, hh⟩
+  have rfl_h : h = 0 := of_decide_eq_true hh
+  subst rfl_h
+  exact h0 t L hrun
+
+lemma trapNone_sound {r : ℕ} : ∀ c t, trapNone c = true → ¬ Runs r c t none := by
+  intro _ _ h; cases h
+
+set_option maxHeartbeats 1000000 in
+lemma ok_small8_quad :
+    (checkSmallN8 2183 trap2183 && checkSmallN8 2246 trap2246 &&
+     checkSmallN8 2242 trapNone && checkSmallN8 2439 trapNone) = true := rfl
+
+lemma bound_2183 {n input k : ℕ} (hn : 0 < n) (hinp : input < 2 ^ n)
+    (hrun : Runs 2183 ⟨false, [], input⟩ k none) : k ≤ targetBound n := by
+  by_cases hn8 : n ≤ 8
+  · have hok : checkSmallN8 2183 trap2183 = true := by
+      have h := ok_small8_quad; simp only [Bool.and_eq_true] at h; exact h.1.1.1
+    exact checkSmallN8_sound trap2183_sound hok hn hn8 hinp hrun
+  · exact quad_bound_n9 quad_2183 (by omega) hinp hrun
+
+lemma bound_2246 {n input k : ℕ} (hn : 0 < n) (hinp : input < 2 ^ n)
+    (hrun : Runs 2246 ⟨false, [], input⟩ k none) : k ≤ targetBound n := by
+  by_cases hn8 : n ≤ 8
+  · have hok : checkSmallN8 2246 trap2246 = true := by
+      have h := ok_small8_quad; simp only [Bool.and_eq_true] at h; exact h.1.1.2
+    exact checkSmallN8_sound trap2246_sound hok hn hn8 hinp hrun
+  · exact quad_bound_n9 quad_2246 (by omega) hinp hrun
+
+lemma bound_2242 {n input k : ℕ} (hn : 0 < n) (hinp : input < 2 ^ n)
+    (hrun : Runs 2242 ⟨false, [], input⟩ k none) : k ≤ targetBound n := by
+  by_cases hn8 : n ≤ 8
+  · have hok : checkSmallN8 2242 trapNone = true := by
+      have h := ok_small8_quad; simp only [Bool.and_eq_true] at h; exact h.1.2
+    exact checkSmallN8_sound trapNone_sound hok hn hn8 hinp hrun
+  · exact quad_bound_n9 quad_2242 (by omega) hinp hrun
+
+lemma bound_2439 {n input k : ℕ} (hn : 0 < n) (hinp : input < 2 ^ n)
+    (hrun : Runs 2439 ⟨false, [], input⟩ k none) : k ≤ targetBound n := by
+  by_cases hn8 : n ≤ 8
+  · have hok : checkSmallN8 2439 trapNone = true := by
+      have h := ok_small8_quad; simp only [Bool.and_eq_true] at h; exact h.2
+    exact checkSmallN8_sound trapNone_sound hok hn hn8 hinp hrun
+  · exact quad_bound_n9 quad_2439 (by omega) hinp hrun
+
+end V11Special8
+
+namespace V11Trees
+
+open OMA.S_oeis_a393317
+open V11SoundTest
+open V11A393317
+open V11R8Test
+open V11Special8
+
+def isSkippedRule (r : ℕ) : Bool :=
+  Nat.beq r 378 || Nat.beq r 1351 || Nat.beq r 1447 ||
+  Nat.beq r 425 || Nat.beq r 441 || Nat.beq r 2205 || Nat.beq r 2207 || Nat.beq r 3427 || Nat.beq r 3854 ||
+  Nat.beq r 2574 || Nat.beq r 2830 || Nat.beq r 1507 || Nat.beq r 3555 || Nat.beq r 2183 || Nat.beq r 2246 || Nat.beq r 2242 || Nat.beq r 2439
+
+def checkCert (rule cert : ℕ) : Bool :=
+  let mode := Nat.land cert 3
+  if Nat.beq mode 0 then isSkippedRule rule
+  else if Nat.beq mode 1 then checkPoly rule cert
+  else if Nat.beq mode 2 then checkExp rule cert
+  else false
+
+abbrev checkTree : ℕ → ℕ → CTree → Bool := checkTreeWith checkCert
+
+private def k0 : ℕ := 0x3c3c01
+private def k1 : ℕ := 0x3fffc01
+private def k2 : ℕ := 0x1410006000000003000018000000000000000041004043c3c3d
+private def k3 : ℕ := 0x1410046000000003000018000000000000000202020083c3c3d
+private def k4 : ℕ := 0x100004003c3c29
+private def k5 : ℕ := 0x101004043c3c3d
+private def k6 : ℕ := 0x60000300000000182000c00000000100404043c3c39
+private def k7 : ℕ := 0x102004083c3c3d
+private def k8 : ℕ := 0x110004403c3c3d
+private def k9 : ℕ := 0x120004803c3c3d
+private def k10 : ℕ := 0x1000043c3c15
+private def k11 : ℕ := 0x2000083c3c15
+private def k12 : ℕ := 0x200008003c3c29
+private def k13 : ℕ := 0x201008043c3c3d
+private def k14 : ℕ := 0x60000300000000182000c00000000202008203c3c39
+private def k15 : ℕ := 0x202008083c3c3d
+private def k16 : ℕ := 0x210008403c3c3d
+private def k17 : ℕ := 0x220008803c3c3d
+private def k18 : ℕ := 0x1001040043c3c3d
+private def k19 : ℕ := 0x1002040083c3c3d
+private def k20 : ℕ := 0x1010040403c3c3d
+private def k21 : ℕ := 0x1020040803c3c3d
+private def k22 : ℕ := 0x2001080043c3c3d
+private def k23 : ℕ := 0x2002080083c3c3d
+private def k24 : ℕ := 0x2010080403c3c3d
+private def k25 : ℕ := 0x2020080803c3c3d
+private def k26 : ℕ := 0x10000400000003fffd41
+private def k27 : ℕ := 0x20000800000003fffd41
+private def k28 : ℕ := 0x1000040000000003fffe81
+private def k29 : ℕ := 0x2000080000000003fffe81
+private def k30 : ℕ := 0x1000043fffc15
+private def k31 : ℕ := 0x200008003fffc29
+private def k32 : ℕ := 0x2000083fffc15
+private def k33 : ℕ := 0x100004003fffc29
+private def k34 : ℕ := 0x10000403fffc29
+private def k35 : ℕ := 0x20000803fffc29
+private def k36 : ℕ := 0x100007fffc15
+private def k37 : ℕ := 0x20000bfffc15
+private def k38 : ℕ := 0x20000813d3c15
+private def k39 : ℕ := 0x20000823e3c15
+private def k40 : ℕ := 0x1000040007c7c29
+private def k41 : ℕ := 0x100004000bcbc29
+private def k42 : ℕ := 0x10000400000000003fffe81
+private def k43 : ℕ := 0x20000800000000003fffe81
+private def k44 : ℕ := 0x100004000000003fffd41
+private def k45 : ℕ := 0x200008000000003fffd41
+private def k46 : ℕ := 0x1010040400000003ffffc1
+private def k47 : ℕ := 0x1020040800000003ffffc1
+private def k48 : ℕ := 0x2010080400000003ffffc1
+private def k49 : ℕ := 0x2020080800000003ffffc1
+private def k50 : ℕ := 0x10000407c7c15
+private def k51 : ℕ := 0x1410006000000003000018000000000000004450004407c7c7d
+private def k52 : ℕ := 0x1410006000000003000018000000000000009090008407c7c7d
+private def k53 : ℕ := 0x1410006000000003000018000000000000040410040407c7c7d
+private def k54 : ℕ := 0x1410006000000003000018000000002000082010080417d7d7d
+private def k55 : ℕ := 0x1410046000000003000018000000000100000920010813d3d3d
+private def k56 : ℕ := 0x1410046000000003000018000000000200002220020813d3d3d
+private def k57 : ℕ := 0x1410046000000003000018000000001000040420100817d3d3d
+private def k58 : ℕ := 0x1410046000000003000018000000002000002020200813d3d3d
+private def k59 : ℕ := 0x1c2000600000000300001800000000000040005000440bcbcbd
+private def k60 : ℕ := 0x1000040bcbc15
+private def k61 : ℕ := 0x300001800000000000080001000840bcbc9d
+private def k62 : ℕ := 0x141000600000000300001800000000000400041004040bcbcbd
+private def k63 : ℕ := 0x141000600000000300001800000020000800201008042bebebd
+private def k64 : ℕ := 0x1c20046000000003000018000000010000000120010823e3e3d
+private def k65 : ℕ := 0x3000018000000020000000020020823e3e1d
+private def k66 : ℕ := 0x141004600000000300001800000010000400042010082be3e3d
+private def k67 : ℕ := 0x1410046000000003000018000000200000002020200823e3e3d
+private def k68 : ℕ := 0x60000300000000000000000000005000440007c7c79
+private def k69 : ℕ := 0x60000300000000184000c00000009000840087c7c79
+private def k70 : ℕ := 0x60000300000000182000c00000041004040407c7c79
+private def k71 : ℕ := 0x60000300000000182000c02000081008042017d7d79
+private def k72 : ℕ := 0x60000300000000182000c0000040100044044bcbcb9
+private def k73 : ℕ := 0x60000300000000182000c0000080100084108bcbcb9
+private def k74 : ℕ := 0x60000300000000182000c0000400100404040bcbcb9
+private def k75 : ℕ := 0x60000300000000182000e0000800100804202bebeb9
+private def k76 : ℕ := 0x2000080013d3c29
+private def k77 : ℕ := 0x60000300000000000000000100002001080013d3d39
+private def k78 : ℕ := 0x60000300000000184000c00200002002080213d3d39
+private def k79 : ℕ := 0x60000300000000182000c01000042010080417d3d39
+private def k80 : ℕ := 0x60000300000000182000c02000002020082013d3d39
+private def k81 : ℕ := 0x60000300000000182000c10000002001080923e3e39
+private def k82 : ℕ := 0x2000080023e3c29
+private def k83 : ℕ := 0x60000300000000182000c20000002002082223e3e39
+private def k84 : ℕ := 0x60000300000000182000d0000400201008042be3e39
+private def k85 : ℕ := 0x60000300000000182000e00000002020082023e3e39
+private def k86 : ℕ := 0x1000041fdfc15
+private def k87 : ℕ := 0x200008003bfbc29
+private def k88 : ℕ := 0x1c1000a060000305000018180000d0100404040404043fffffd
+private def k89 : ℕ := 0x1c10086060000305000018180000e0200808202020203fffffd
+private def k90 : ℕ := 0x1000040fcfc15
+private def k91 : ℕ := 0x6000030000000000000010000400000400003fffe91
+private def k92 : ℕ := 0x6000030000000000000020000800002000003fffe91
+private def k93 : ℕ := 0x2000083bfbc15
+private def k94 : ℕ := 0x180000c0100004000000043fffd45
+private def k95 : ℕ := 0x180000c0200008000000203fffd45
+private def k96 : ℕ := 0xc000060a000030300001828200150100404040404043fffff9
+private def k97 : ℕ := 0xc000060a0000303000018282008e0200808202020203fffff9
+private def k98 : ℕ := 0x300001800000000100004000004003fffd49
+private def k99 : ℕ := 0x300001800000000200008000020003fffd49
+private def k100 : ℕ := 0xc00006060000303000018180000d0100404040404043fffffd
+private def k101 : ℕ := 0xc00006060000303000018180000e0200808202020203fffffd
+private def k102 : ℕ := 0x100004001fdfc29
+private def k103 : ℕ := 0xc0000600000000000000000000010000400040000003fffea1
+private def k104 : ℕ := 0xc0000600000000000000000000020000800200000003fffea1
+private def k105 : ℕ := 0x2000080033f3c29
+private def tr0 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))))) (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))))) (.n (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))))) (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))))))) (.n (.n (.n (.n (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2))) (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2)))) (.n (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2))) (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2))))) (.n (.n (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2))) (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2)))) (.n (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2))) (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2)))))) (.n (.n (.n (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2))) (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2)))) (.n (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2))) (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2))))) (.n (.n (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2))) (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2)))) (.n (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2))) (.n (.n (.l k2) (.l k2)) (.n (.l k2) (.l k2)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))))) (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))))) (.n (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))))) (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))))))) (.n (.n (.n (.n (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3))) (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3)))) (.n (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3))) (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3))))) (.n (.n (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3))) (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3)))) (.n (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3))) (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3)))))) (.n (.n (.n (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3))) (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3)))) (.n (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3))) (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3))))) (.n (.n (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3))) (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3)))) (.n (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3))) (.n (.n (.l k3) (.l k3)) (.n (.l k3) (.l k3)))))))))
+private def tr1 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x1c1000a00000000704002800000001c1000a0e0800507040028180000c4100404040404043fffffd)) (.n (.l k1) (.l 0x1c1008600000000704021800000001c100860e0804307040218180000e0202008202020203fffffd)))) (.n (.n (.n (.l k28) (.l k46)) (.n (.l k28) (.l k47))) (.n (.n (.l k28) (.l 0x1c1000a0a0000307000018180000c1100044040404043fffffd)) (.n (.l k28) (.l 0x1c100860a0000307000018180000c1200048202020203fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x1c1000a000000005000018180000c0100004040004043fffd6d)) (.n (.l k1) (.l 0x1c10086000000005000018180000c0200008200020203fffd6d)))) (.n (.n (.n (.l k29) (.l k48)) (.n (.l k29) (.l k49))) (.n (.n (.l k29) (.l 0x1c1000a000000005000018180000c2100084040004043ffffed)) (.n (.l k29) (.l 0x1c10086000000005000018180000c2200088200020203ffffed)))))) (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x141000600000000300001800000001c1000a0a0800305040018180000c4100404040404043fffffd)) (.n (.l k1) (.l 0x141004600000000300001800000001c100860a0802305040118180000e0202008202020203fffffd)))) (.n (.n (.n (.l k42) (.l 0x6000030000000000000010010400400040003ffffd1)) (.n (.l k42) (.l 0x342000a060000309000018280000d002040080808080bfffffd))) (.n (.n (.l k42) (.l k88)) (.n (.l 0x820002048600060c820002047a180e148c3012047a1c121c8a2a1e0482241a050040404040404043ffff82) (.l 0x1c10086060000305000018180000d0200408200820203fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x1c1000a000000005000018180000c0100004040004043fffd6d)) (.n (.l k1) (.l 0x1c10086000000005000018180000c0200008200020203fffd6d)))) (.n (.n (.n (.l k43) (.l 0x6000030000000000000020010800400100003ffffd1)) (.n (.l k43) (.l 0x3420086060000309000018280000e0020800820202023fffffd))) (.n (.n (.l k43) (.l 0x1c10006060000305000018180000e0100804041004043fffffd)) (.n (.l 0x60000300000000182000c14200060a0000307040018282000e0200820202020203ffff91) (.l k89))))))) (.n (.n (.n (.n (.n (.n (.l k50) (.l k51)) (.n (.l k90) (.l k52))) (.n (.n (.l k30) (.l k53)) (.n (.l k30) (.l k54)))) (.n (.n (.n (.l k50) (.l k51)) (.n (.l 0x180000c1c2000600000000500001800000000000040445000440fcfcfd) (.l k52))) (.n (.n (.l 0x600003000000000000000000000000000000000000000000001040040001000043ffff95) (.l k53)) (.n (.l 0x1000040001000043fffe95) (.l k54))))) (.n (.n (.n (.n (.l k50) (.l k51)) (.n (.l k90) (.l k52))) (.n (.n (.l k30) (.l k53)) (.n (.l k30) (.l k54)))) (.n (.n (.n (.l k50) (.l k51)) (.n (.l 0x180000c1c2000600000000500001800000000000080909000840fcfcfd) (.l k52))) (.n (.n (.l 0x600003000000000000000000000000000000000000000000002100080001000043ffff95) (.l k53)) (.n (.l 0x2000080001000043fffe95) (.l k54)))))) (.n (.n (.n (.n (.n (.l k50) (.l k51)) (.n (.l k86) (.l k52))) (.n (.n (.l k30) (.l k53)) (.n (.l k30) (.l k54)))) (.n (.n (.n (.l k50) (.l k51)) (.n (.l 0x180000c242000600000000500001800000000000404041004040fcfcfd) (.l k52))) (.n (.n (.l 0x10000400001000043fffe95) (.l k53)) (.n (.l 0x820002048600060c820002047a180e148c301e04820002047a1c121c820002050040404041004043ffff96) (.l k54))))) (.n (.n (.n (.n (.l k50) (.l k51)) (.n (.l k86) (.l k52))) (.n (.n (.l k30) (.l k53)) (.n (.l k30) (.l k54)))) (.n (.n (.n (.l k50) (.l k51)) (.n (.l 0) (.l k52))) (.n (.n (.l 0x20000800001000043fffe95) (.l k53)) (.n (.l 0x60000300000000182000c0c2000600000000504001800000020200820201020043ffff95) (.l k54)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l k28) (.l k46)) (.n (.l k28) (.l k47))) (.n (.n (.l k28) (.l 0x3c1080a1218003070c0018180000c1100044004040407fffffd)) (.n (.l k28) (.l 0x3c108861218023070c0118180000c1200048010101013fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l k29) (.l k48)) (.n (.l k29) (.l k49))) (.n (.n (.l k29) (.l 0x180000c210008400000000bffffc5)) (.n (.l k29) (.l 0x180000c2200088000000023ffffc5)))))) (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x14100060000000030000180000000241000a0e0800307040018280000c4100404040404043fffffd)) (.n (.l k1) (.l 0x1410046000000003000018000000024200c6161004309080218382008e0202008202020203fffffd)))) (.n (.n (.n (.l k91) (.l 0)) (.n (.l 0x820002049010060482000204880a0a148c1e0e048600060c8e1412047c140e050040404040404043fffe92) (.l 0x43000a0600003010c00281860015002040084840484bffffd1))) (.n (.n (.l k91) (.l k88)) (.n (.l 0x820002048600060c820002047a180e14883012048600060c82241a047a180e150040404040404043ffff92) (.l 0x1c10086060000305000018180000d0200408200408103fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l k92) (.l 0)) (.n (.l 0x182000c0000000060000300000000182000e0000820002000203fffe91) (.l 0x4300060600003010c0018186000e0020800a22022223ffffd1))) (.n (.n (.l k92) (.l 0x1c10046060000305000018180000e0100804042010083fffffd)) (.n (.l 0x60000300000000182000c0c20006060000305040018182000e0200820202020203ffff91) (.l k89))))))) (.n (.n (.n (.n (.n (.n (.l k38) (.l k55)) (.n (.l k38) (.l k56))) (.n (.n (.l k93) (.l k57)) (.n (.l k93) (.l k58)))) (.n (.n (.n (.l k38) (.l k55)) (.n (.l k38) (.l k56))) (.n (.n (.l 0x600003000000000000000242000600000000500001800000001080040082008083bfbfbd) (.l k57)) (.n (.l 0x1000040002000083bfbe95) (.l k58))))) (.n (.n (.n (.n (.l k38) (.l k55)) (.n (.l k38) (.l k56))) (.n (.n (.l k93) (.l k57)) (.n (.l k93) (.l k58)))) (.n (.n (.n (.l k38) (.l k55)) (.n (.l k38) (.l k56))) (.n (.n (.l 0x600003000000000000000242004600000000500001800000002200080202020083bfbfbd) (.l k57)) (.n (.l 0x2000080002000083bfbe95) (.l k58)))))) (.n (.n (.n (.n (.n (.l k38) (.l k55)) (.n (.l k38) (.l k56))) (.n (.n (.l k32) (.l k57)) (.n (.l k32) (.l k58)))) (.n (.n (.n (.l k38) (.l k55)) (.n (.l k38) (.l k56))) (.n (.n (.l 0x10000400002000083fffe95) (.l k57)) (.n (.l 0x60000300000000182000c042880600000000500001800000010040404042004083ffff9d) (.l k58))))) (.n (.n (.n (.n (.l k38) (.l k55)) (.n (.l k38) (.l k56))) (.n (.n (.l k32) (.l k57)) (.n (.l k32) (.l k58)))) (.n (.n (.n (.l k38) (.l k55)) (.n (.l k38) (.l k56))) (.n (.n (.l 0x20000800002000083bfbe95) (.l k57)) (.n (.l 0x600003000000000000000242004600000000500001800000020200800202020083bfbfbd) (.l k58)))))))))
+private def tr2 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4))) (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4)))) (.n (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4))) (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4))))) (.n (.n (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4))) (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4)))) (.n (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4))) (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4)))))) (.n (.n (.n (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4))) (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4)))) (.n (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4))) (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4))))) (.n (.n (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4))) (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4)))) (.n (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4))) (.n (.n (.l k4) (.l k4)) (.n (.l k4) (.l k4))))))) (.n (.n (.n (.n (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5))) (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5)))) (.n (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5))) (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5))))) (.n (.n (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5))) (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5)))) (.n (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5))) (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5)))))) (.n (.n (.n (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5))) (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5)))) (.n (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5))) (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5))))) (.n (.n (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5))) (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5)))) (.n (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5))) (.n (.n (.l k5) (.l k5)) (.n (.l k5) (.l k5)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6))) (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6)))) (.n (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6))) (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6))))) (.n (.n (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6))) (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6)))) (.n (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6))) (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6)))))) (.n (.n (.n (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6))) (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6)))) (.n (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6))) (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6))))) (.n (.n (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6))) (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6)))) (.n (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6))) (.n (.n (.l k6) (.l k6)) (.n (.l k6) (.l k6))))))) (.n (.n (.n (.n (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7))) (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7)))) (.n (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7))) (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7))))) (.n (.n (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7))) (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7)))) (.n (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7))) (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7)))))) (.n (.n (.n (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7))) (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7)))) (.n (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7))) (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7))))) (.n (.n (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7))) (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7)))) (.n (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7))) (.n (.n (.l k7) (.l k7)) (.n (.l k7) (.l k7)))))))))
+private def tr3 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k34) (.l 0x10000410000403fffd69)) (.n (.l 0x600003000000000000000000000000000000000000000000000004000010000403fffd29) (.l 0x20000810000403fffd69))) (.n (.n (.l k34) (.l 0x1400006000000007040018000000000000000e0800300000000180000c4100404010400443fffffd)) (.n (.l k34) (.l 0x1400006000000007040218000000000000000e0804300000000180000e0202008012000603fffffd)))) (.n (.n (.n (.l 0x1000040010000403fffea9) (.l 0x1010040410000403ffffe9)) (.n (.l 0x600003000000000000000000000000000000000000000000001004040010000403ffffa9) (.l 0x1020040810000403ffffe9))) (.n (.n (.l 0x1000040010000403fffea9) (.l 0xa0000300000000180000c1100044010400443fffffd)) (.n (.l 0x60000300000000182000c000000000000000000000000000001004040410000403ffffa9) (.l 0xa0000300000000180000c1200048012000603fffffd))))) (.n (.n (.n (.n (.l 0xc000060000000000000000000000000000000000000000000000000000400000010000403fffe29) (.l 0xc000060000000000000000000000000000000000000000000000000000410000410000403ffff69)) (.n (.l 0xc000060600003000000000000000000000000000000000000000000000404000010000403ffff29) (.l 0xc000060000000000000000000000000000000000000000000000000000420000810000403ffff69))) (.n (.n (.l 0xc000060000000000000000000000000000000000000000000000000000400000010000403fffe29) (.l 0xc00006000000000000000000000000000000e0000300000000180000c0500004010400443ffff6d)) (.n (.l 0xc000060a00003000000001820014000000000000000000000000000000404000410000403fffe29) (.l 0xc0000600000000b08021800000000000000161004300000000180000c0600048012000603fffffd)))) (.n (.n (.n (.l 0x2000080010000403fffea9) (.l 0x2010080410000403ffffe9)) (.n (.l 0x600003000000000000000000000000000000000000000000002004080010000403ffffa9) (.l 0x2020080810000403ffffe9))) (.n (.n (.l 0x2000080010000403fffea9) (.l 0x180000c2100084010000443ffffed)) (.n (.l 0x60000300000000182000c000000000000000000000000000002010080410000403ffffa9) (.l 0x180000c2200088010000603ffffed)))))) (.n (.n (.n (.n (.n (.l k34) (.l 0x10000410000403fffd69)) (.n (.l 0x600003000000000000000000000000000000000000000000000004000010000403fffd29) (.l 0x20000810000403fffd69))) (.n (.n (.l k34) (.l 0x1410006000000003000018000000000000000a0800300000000180000c4100404010400443fffffd)) (.n (.l k34) (.l 0x1410046000000003000018000000000000000a0802300000000180000e0202008012000603fffffd)))) (.n (.n (.n (.l 0x10000400010000403fffea9) (.l 0x6000030000000000000010010400410040403fffff9)) (.n (.l 0x600003000000000000000000000000000000000000000000010004400010000403ffffa9) (.l 0x60000300000000280000d002040081008040bfffffd))) (.n (.n (.l 0x10000400010000403fffea9) (.l 0x60000300000000180000d0100404010400443fffffd)) (.n (.l 0x60000300000000182000c00000000a0800300000000185000d0040404010400443ffffa9) (.l 0x60000300000000180000d0200408010800603fffffd))))) (.n (.n (.n (.n (.l k34) (.l 0x14100060000000030000180000000000000000000000000000000000000410040410000403ffffe9)) (.n (.l 0xc1000a0600003050000180000000000000000000000000000000000000404040010000403fffd29) (.l 0x14100460000000030000180000000000000000000000000000000000000420100810000403ffffe9))) (.n (.n (.l k34) (.l 0x180000c0100004010000443fffd6d)) (.n (.l k34) (.l 0x180000c0200008010000603fffd6d)))) (.n (.n (.n (.l 0x20000800010000403fffea9) (.l 0x6000030000000000000020010800410100403fffff9)) (.n (.l 0x60000300000000380000c00000000a000030000000000000020004800410040403ffffb9) (.l 0x60000300000000280000e0020800810200423fffffd))) (.n (.n (.l 0x20000800010000403fffea9) (.l 0x60000300000000180000e0100804011000443fffffd)) (.n (.l 0x60000300000000182000c00000000a0000300000000282000e0200820012000603ffffb9) (.l 0x60000300000000180000e0200808012000603fffffd))))))) (.n (.n (.n (.n (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8))) (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8)))) (.n (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8))) (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8))))) (.n (.n (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8))) (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8)))) (.n (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8))) (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8)))))) (.n (.n (.n (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8))) (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8)))) (.n (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8))) (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8))))) (.n (.n (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8))) (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8)))) (.n (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8))) (.n (.n (.l k8) (.l k8)) (.n (.l k8) (.l k8)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k34) (.l 0x140000600000000a06001800000000000000120c00300000000180000c0410040410040407fffffd)) (.n (.l 0x92080e1c8600060c9218160486100e0482000204960c1204820002048e080a140404040410040407fffd2a) (.l 0x140000600000000a06021800000000000000120c04300000000180000c1020100810040413fffffd))) (.n (.n (.l k34) (.l 0x100004010000403fffd69)) (.n (.l k34) (.l 0x200008010000403fffd69)))) (.n (.n (.n (.l 0x6000030000000000000001000040010040403fffeb9) (.l 0x60000300000000180000c1010040410040407fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c1004040410040407ffffb9) (.l 0x60000300000000180000c1020040810040413fffffd))) (.n (.n (.l 0x6000030000000000000001000040010040403fffeb9) (.l 0x60000300000000180000c1100044010040407fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c1004040410040407ffffb9) (.l 0x60000300000000180000c1200048010040413fffffd))))) (.n (.n (.n (.n (.l 0xc000060000000030400280000000000000006080050000000000000000400040010040403fffe29) (.l 0xc00006000000007040018000000000000000e0800300000000180000c0410040410040407fffffd)) (.n (.l 0xc000060600003030400281820014000000006080050000000018200140404040410040407ffff29) (.l 0xc00006000000007040218000000000000000e0804300000000180000c0420040810040413fffffd))) (.n (.n (.l 0xc000060000000030400280000000000000006080050000000000000000400040010040403fffe29) (.l 0xc000060000000010800280000000000000002100050000000018400140500044010040407ffff69)) (.n (.l 0xc00006040c0050306002818300140000000040c0050000000018300140404040410040407fffe29) (.l 0xc0000600000000904001800000000000000120800300000000280000c0600048010040407fffffd)))) (.n (.n (.n (.l 0x6000030000000000000002000080010100403fffeb9) (.l 0x60000300000000180000c2010080410100407fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c2004080410100407ffffb9) (.l 0x60000300000000180000c2020080810100413fffffd))) (.n (.n (.l 0x820002048a000a14820002047a803a34820002048600060c820002047e401e1c2010080410100407ffffba) (.l 0x60000300000000180000c210008401010040bfffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c2010080410100407ffffb9) (.l 0x60000300000000180000c2200088010100423fffffd)))))) (.n (.n (.n (.n (.n (.l k34) (.l 0x2420006000000005000018000000000000000e1000300000000180000c0410040410040407fffffd)) (.n (.l 0x8c1e0e048600060c8e1412047c140e04820002049010060482000204880a0a140404040410040407fffd2a) (.l 0x180000c0020000810000413fffd6d))) (.n (.n (.l k34) (.l 0x1410006000000003000018000000000000000e0800300000000280000c4100404010400443fffffd)) (.n (.l k34) (.l 0x141004600000000300001800000000000000161004300000000382008e0202008012000603fffffd)))) (.n (.n (.n (.l 0x6000030000000000000010000400010400403fffeb9) (.l 0x60000300000000180000d0010400410400407fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000d0004404410400447ffffb9) (.l 0x60000300000000180000d0020400810400413fffffd))) (.n (.n (.l 0x6000030000000000000010000400010400403fffeb9) (.l 0x60000300000000180000d0100404010400443fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000d0040404010400443ffffb9) (.l 0x60000300000000180000d0200408010400503fffffd))))) (.n (.n (.n (.n (.l k34) (.l 0x1410006000000003000018000000000000000a0800300000000180000c0410040410040407fffffd)) (.n (.l 0xc1800a06000030206002818300140000000060c0050000000010300140404040410040407fffd29) (.l 0x1410046000000003000018000000000000000a0802300000000180000c0420100810040413fffffd))) (.n (.n (.l k34) (.l 0x100004010000403fffd69)) (.n (.l k34) (.l 0x200008010000403fffd69)))) (.n (.n (.n (.l 0x6000030000000000000020000800012000403fffeb9) (.l 0x60000300000000180000e0010800412000407fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000e0004820412000607ffffb9) (.l 0x60000300000000180000e0020800812000413fffffd))) (.n (.n (.l 0x6000030000000000000020000800012000403fffeb9) (.l 0x60000300000000180000e0100804012000483fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000e0200820012000603ffffb9) (.l 0x60000300000000180000e0200808012000603fffffd))))))) (.n (.n (.n (.n (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9))) (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9)))) (.n (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9))) (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9))))) (.n (.n (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9))) (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9)))) (.n (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9))) (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9)))))) (.n (.n (.n (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9))) (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9)))) (.n (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9))) (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9))))) (.n (.n (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9))) (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9)))) (.n (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9))) (.n (.n (.l k9) (.l k9)) (.n (.l k9) (.l k9)))))))))
+private def tr4 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))))) (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))))) (.n (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))))) (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))))))) (.n (.n (.n (.n (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10))) (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10)))) (.n (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10))) (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10))))) (.n (.n (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10))) (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10)))) (.n (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10))) (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10)))))) (.n (.n (.n (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10))) (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10)))) (.n (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10))) (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10))))) (.n (.n (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10))) (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10)))) (.n (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10))) (.n (.n (.l k10) (.l k10)) (.n (.l k10) (.l k10)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))))) (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))))) (.n (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))))) (.n (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0)))) (.n (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))) (.n (.n (.l k0) (.l k0)) (.n (.l k0) (.l k0))))))) (.n (.n (.n (.n (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11))) (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11)))) (.n (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11))) (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11))))) (.n (.n (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11))) (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11)))) (.n (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11))) (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11)))))) (.n (.n (.n (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11))) (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11)))) (.n (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11))) (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11))))) (.n (.n (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11))) (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11)))) (.n (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11))) (.n (.n (.l k11) (.l k11)) (.n (.l k11) (.l k11)))))))))
+private def tr5 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0xb6282e448200020494161e2482000204c0424a5496262634a62c3a348600060c4100404040404043fffffe)) (.n (.l k1) (.l 0x7040218000000000000000e0804300000000180000c0202008002000203fffdd5)))) (.n (.n (.n (.l k28) (.l k46)) (.n (.l k28) (.l k47))) (.n (.n (.l k28) (.l 0x82000204820002048200020482000204ba1032448a000a148e000e1c8600060c1100044004400443fffffe)) (.n (.l k28) (.l 0x34400860a0000307000018180000c1200048012001203fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k94)) (.n (.l k1) (.l k95)))) (.n (.n (.n (.l k29) (.l k48)) (.n (.l k29) (.l k49))) (.n (.n (.l k29) (.l 0x5000018180000c2100084000000843ffffcd)) (.n (.l k29) (.l 0x5000018180000c2200088000002203ffffcd)))))) (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x141000600000000300001800000002c2000a0a0800307040018180000c4100404040404043fffffd)) (.n (.l k1) (.l 0x141004600000000300001800000005c7110a0a080230b080218180000e0202008202020203fffffd)))) (.n (.n (.n (.l k42) (.l 0x6000030000000000000010010400400040003ffffd1)) (.n (.l k42) (.l 0x60000300000000280000d002040080008000bffffd5))) (.n (.n (.l k42) (.l k88)) (.n (.l 0x60000300000000182000c043000a0a08003010a0028185000d0040404040404043ffff81) (.l 0x1c10086060000305000018180000d0200408040810203fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k94)) (.n (.l k1) (.l k95)))) (.n (.n (.n (.l k43) (.l 0x6000030000000000000020010800400100003ffffd1)) (.n (.l k43) (.l 0x60000300000000280000e0020800800200023ffffd5))) (.n (.n (.l k43) (.l 0x1c10006060000305000018180000e0100804201008043fffffd)) (.n (.l 0x60000300000000182000c14100060a0000305040018282000e0200820202020203ffff91) (.l k89))))))) (.n (.n (.n (.n (.n (.n (.l k90) (.l 0x300001800000002c3000600000000500001800000000000040405000440fcfcfd)) (.n (.l k90) (.l 0x30000180000000000000000000000500001800000000000080801000840fcfcdd))) (.n (.n (.l k30) (.l 0x30000180000000242000600000000500001800000000000404041004040fcfcfd)) (.n (.l k30) (.l 0)))) (.n (.n (.n (.l k59) (.l k59)) (.n (.l k59) (.l k59))) (.n (.n (.l k59) (.l k59)) (.n (.l k59) (.l k59))))) (.n (.n (.n (.n (.l k60) (.l k60)) (.n (.l k60) (.l k60))) (.n (.n (.l k60) (.l k60)) (.n (.l k60) (.l k60)))) (.n (.n (.n (.l k61) (.l k61)) (.n (.l k61) (.l k61))) (.n (.n (.l k61) (.l k61)) (.n (.l k61) (.l k61)))))) (.n (.n (.n (.n (.n (.l k86) (.l 0x30000180000000242000600000000500001800000000010400441004041fdfdfd)) (.n (.l k86) (.l 0x30000180000000242004600000000500001800000000021000901010041fdfdfd))) (.n (.n (.l k30) (.l 0x30000180000000242000600000000500001800000000100404041004041fdfdfd)) (.n (.l k30) (.l 0x14100460000000030000180000000345108a00000000500001800000020202008201020043fffffd)))) (.n (.n (.n (.l k62) (.l k62)) (.n (.l k62) (.l k62))) (.n (.n (.l k62) (.l k62)) (.n (.l k62) (.l k62))))) (.n (.n (.n (.n (.l k86) (.l 0x10000401000041fdfd55)) (.n (.l k86) (.l 0x20000801000041fdfd55))) (.n (.n (.l k30) (.l 0x100004001000041fdfd55)) (.n (.l k30) (.l 0x200008001000043fffd55)))) (.n (.n (.n (.l k63) (.l k63)) (.n (.l k63) (.l k63))) (.n (.n (.l k63) (.l k63)) (.n (.l k63) (.l k63)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l k28) (.l k46)) (.n (.l k28) (.l k47))) (.n (.n (.l k28) (.l 0x180000c1100044000000007ffffc5)) (.n (.l k28) (.l 0x180000c1200048000000013ffffc5))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l k29) (.l k48)) (.n (.l k29) (.l k49))) (.n (.n (.l k29) (.l 0x180000c210008400000000bffffc5)) (.n (.l k29) (.l 0x180000c2200088000000023ffffc5)))))) (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x14100060000000030000180000000342000a0e0800309040018280000c4100404040404043fffffd)) (.n (.l k1) (.l 0)))) (.n (.n (.n (.l 0xc1000a06000030500001800000010000400040404003fffe91) (.l 0x42000a060000301080018184000d0010400440404043ffffd1)) (.n (.l 0x60c0050000000010300140c1800a06000030206002818300150040404040404043fffe91) (.l 0x42000a06000030108002818400150020400840404043ffffd1))) (.n (.n (.l 0xc1000a06000030500001800000010000400040404003fffe91) (.l k88)) (.n (.l 0x60000300000000182000c0c1000a060000303040018182000d0040404040404043ffff91) (.l 0x1c10086060000305000018180000d0200408040404103fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l 0xc1000606000030500001800000020000800202020003fffe91) (.l 0x420006060000301080018184000e0010800602020203ffffd1)) (.n (.l 0x60c00300000000103000c0c18006060000302060018183000e0200820202020203fffe91) (.l 0x420006060000301080018184000e0020800a02020203ffffd1))) (.n (.n (.l 0xc1000606000030500001800000020000800202020003fffe91) (.l 0x1c10046060000305000018180000e0100804202020083fffffd)) (.n (.l 0x60000300000000182000c0c10006060000303040018182000e0200820202020203ffff91) (.l k89))))))) (.n (.n (.n (.n (.n (.n (.l k39) (.l k39)) (.n (.l k39) (.l k39))) (.n (.n (.l k39) (.l k39)) (.n (.l k39) (.l k39)))) (.n (.n (.n (.l k64) (.l k64)) (.n (.l k64) (.l k64))) (.n (.n (.l k64) (.l k64)) (.n (.l k64) (.l k64))))) (.n (.n (.n (.n (.l k39) (.l k39)) (.n (.l k39) (.l k39))) (.n (.n (.l k39) (.l k39)) (.n (.l k39) (.l k39)))) (.n (.n (.n (.l k65) (.l k65)) (.n (.l k65) (.l k65))) (.n (.n (.l k65) (.l k65)) (.n (.l k65) (.l k65)))))) (.n (.n (.n (.n (.n (.l k32) (.l 0x141000600000000300001800000003c5884600000000704001800000009010800492009083fffffd)) (.n (.l k32) (.l 0))) (.n (.n (.l k32) (.l 0x141000600000000300001800000002c2000a00000000704001800000004100404042004083fffffd)) (.n (.l k32) (.l 0x1410046000000003000018000000044610ca00000000704011800000020202008202020083fffffd)))) (.n (.n (.n (.l k66) (.l k66)) (.n (.l k66) (.l k66))) (.n (.n (.l k66) (.l k66)) (.n (.l k66) (.l k66))))) (.n (.n (.n (.n (.l k32) (.l 0x10000402000083fffd55)) (.n (.l k32) (.l 0x20000802000083fffd55))) (.n (.n (.l k32) (.l 0x100004002000083fffd55)) (.n (.l k32) (.l 0x200008002000083fffd55)))) (.n (.n (.n (.l k67) (.l k67)) (.n (.l k67) (.l k67))) (.n (.n (.l k67) (.l k67)) (.n (.l k67) (.l k67)))))))))
+private def tr6 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12))) (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12)))) (.n (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12))) (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12))))) (.n (.n (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12))) (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12)))) (.n (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12))) (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12)))))) (.n (.n (.n (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12))) (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12)))) (.n (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12))) (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12))))) (.n (.n (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12))) (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12)))) (.n (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12))) (.n (.n (.l k12) (.l k12)) (.n (.l k12) (.l k12))))))) (.n (.n (.n (.n (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13))) (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13)))) (.n (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13))) (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13))))) (.n (.n (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13))) (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13)))) (.n (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13))) (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13)))))) (.n (.n (.n (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13))) (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13)))) (.n (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13))) (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13))))) (.n (.n (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13))) (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13)))) (.n (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13))) (.n (.n (.l k13) (.l k13)) (.n (.l k13) (.l k13)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14))) (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14)))) (.n (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14))) (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14))))) (.n (.n (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14))) (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14)))) (.n (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14))) (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14)))))) (.n (.n (.n (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14))) (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14)))) (.n (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14))) (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14))))) (.n (.n (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14))) (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14)))) (.n (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14))) (.n (.n (.l k14) (.l k14)) (.n (.l k14) (.l k14))))))) (.n (.n (.n (.n (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15))) (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15)))) (.n (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15))) (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15))))) (.n (.n (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15))) (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15)))) (.n (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15))) (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15)))))) (.n (.n (.n (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15))) (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15)))) (.n (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15))) (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15))))) (.n (.n (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15))) (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15)))) (.n (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15))) (.n (.n (.l k15) (.l k15)) (.n (.l k15) (.l k15)))))))))
+private def tr7 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k35) (.l 0x10000420000803fffd69)) (.n (.l 0x600003000000000000000000000000000000000000000000000020000020000803fffd29) (.l 0x20000820000803fffd69))) (.n (.n (.l k35) (.l 0x242000a000000005080028000000000000000e1000500000000180000c4100404020400843fffffd)) (.n (.l k35) (.l 0x2420086000000005080218000000000000000e1004300000000180000e0202008022000a03fffffd)))) (.n (.n (.n (.l 0x1000040020000803fffea9) (.l 0x1010040420000803ffffe9)) (.n (.l 0x600003000000000000000000000000000000000000000000001020040020000803ffffa9) (.l 0x1020040820000803ffffe9))) (.n (.n (.l 0x1000040020000803fffea9) (.l 0xa0000300000000180000c1100044020400843fffffd)) (.n (.l 0x60000300000000182000c000000000000000000000000000001008042020000803ffffa9) (.l 0xa0000300000000180000c1200048022000a03fffffd))))) (.n (.n (.n (.n (.l 0xc000060000000000000000000000000000000000000000000000000002000000020000803fffe29) (.l 0xc000060000000000000000000000000000000000000000000000000002010000420000803ffff69)) (.n (.l 0xc000060600003000000000000000000000000000000000000000000002020000020000803ffff29) (.l 0xc000060000000000000000000000000000000000000000000000000002020000820000803ffff69))) (.n (.n (.l 0xc000060000000000000000000000000000000000000000000000000002000000020000803fffe29) (.l 0xc0000600000000000000000000000000000000000000000000180000c2100004020000843ffff6d)) (.n (.l 0xc000060a0000300000000182000c000000000000000000000000000002020002020000803fffe29) (.l 0xc0000600000000700001800000000000000000000000000000180000c2200208020000a03ffffed)))) (.n (.n (.n (.l 0x2000080020000803fffea9) (.l 0x2010080420000803ffffe9)) (.n (.l 0x600003000000000000000000000000000000000000000000002020080020000803ffffa9) (.l 0x2020080820000803ffffe9))) (.n (.n (.l 0x2000080020000803fffea9) (.l 0x180000c2100084020000843ffffed)) (.n (.l 0x60000300000000182000c000000000000000000000000000002020082020000803ffffa9) (.l 0x180000c2200088020000a03ffffed)))))) (.n (.n (.n (.n (.n (.l k35) (.l 0x10000420000803fffd69)) (.n (.l 0x600003000000000000000000000000000000000000000000000020000020000803fffd29) (.l 0x20000820000803fffd69))) (.n (.n (.l k35) (.l 0x1410006000000003000018000000000000000a0800300000000180000c4100404020400843fffffd)) (.n (.l k35) (.l 0x1410046000000003000018000000000000000a0802300000000180000e0202008022000a03fffffd)))) (.n (.n (.n (.l 0x10000400020000803fffea9) (.l 0x6000030000000000000010010400420040803fffff9)) (.n (.l 0x600003000000000000000000000000000000000000000000010020400020000803ffffa9) (.l 0x60000300000000280000d002040082008080bfffffd))) (.n (.n (.l 0x10000400020000803fffea9) (.l 0x60000300000000180000d0100404020400843fffffd)) (.n (.l 0x60000300000000182000c00000000a0800300000000185000d0040404020400843ffffa9) (.l 0x60000300000000180000d0200408020800a03fffffd))))) (.n (.n (.n (.n (.l k35) (.l 0x14100060000000030000180000000000000000000000000000000000002010080420000803ffffe9)) (.n (.l 0xc100060600003050000180000000000000000000000000000000000002020200020000803fffd29) (.l 0x14100460000000030000180000000000000000000000000000000000002020200820000803ffffe9))) (.n (.n (.l k35) (.l 0x180000c0100004020000843fffd6d)) (.n (.l k35) (.l 0x180000c0200008020000a03fffd6d)))) (.n (.n (.n (.l 0x20000800020000803fffea9) (.l 0x6000030000000000000020010800420100803fffff9)) (.n (.l 0x60000300000000184000c00000000a0000300000000284000e0020802020200823ffffb9) (.l 0x60000300000000280000e0020800820200823fffffd))) (.n (.n (.l 0x20000800020000803fffea9) (.l 0x60000300000000180000e0100804021000843fffffd)) (.n (.l 0x60000300000000182000c00000000a0000300000000282000e0200820022000a03ffffb9) (.l 0x60000300000000180000e0200808022000a03fffffd))))))) (.n (.n (.n (.n (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16))) (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16)))) (.n (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16))) (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16))))) (.n (.n (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16))) (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16)))) (.n (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16))) (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16)))))) (.n (.n (.n (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16))) (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16)))) (.n (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16))) (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16))))) (.n (.n (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16))) (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16)))) (.n (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16))) (.n (.n (.l k16) (.l k16)) (.n (.l k16) (.l k16)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k35) (.l 0x180000c001000042000080bfffd6d)) (.n (.l 0x60000300000000182000c0000000000000000000000182000c0020002020000823fffd29) (.l 0x180000c0020000820000823fffd6d))) (.n (.n (.l k35) (.l 0x100004020000803fffd69)) (.n (.l k35) (.l 0x200008020000803fffd69)))) (.n (.n (.n (.l 0xa0000300000000283000c0000000060000300000000203000c1008040820080823ffffb9) (.l 0x60000300000000180000c101004042008080bfffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c1020042020080823ffffb9) (.l 0x60000300000000180000c1020040820080823fffffd))) (.n (.n (.l 0x6000030000000000000001000040020080803fffeb9) (.l 0x60000300000000180000c1100044020080807fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c1008042020080823ffffb9) (.l 0x60000300000000180000c1200048020080813fffffd))))) (.n (.n (.n (.n (.l 0x8600060c92080e1c86100e0492181604820002048e080a1482000204960c12042020202020200823fffe2a) (.l 0xc00006000000007040118000000000000000e0802300000000180000c201020042020080bfffffd)) (.n (.l 0xc00006060000303040018182000c0000000060800300000000182000c2020202020200823ffff29) (.l 0xc00006000000007040218000000000000000e0804300000000180000c2020200820200823fffffd))) (.n (.n (.l 0x8600060c9e1012248e0e0e049a221e048200020490080a14820002048c1a16042020202020200823fffe2a) (.l 0xc0000600000000108001800000000000000021000300000000184000c2100204020200823ffff69)) (.n (.l 0xc00006040c00303060018183000c0000000040c00300000000183000c2020202020200823fffe29) (.l 0xc0000600000000904021800000000000000120804300000000280000c2200208020200823fffffd)))) (.n (.n (.n (.l 0xa0000300000000283000c0000000060000300000000203000c2020082020200823ffffb9) (.l 0x60000300000000180000c201008042020080bfffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c2020082020200823ffffb9) (.l 0x60000300000000180000c2020080820200823fffffd))) (.n (.n (.l 0xa0000300000000284000c0000000060000300000000184000c2020082020200823ffffb9) (.l 0x60000300000000180000c210008402020080bfffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c2020082020200823ffffb9) (.l 0x60000300000000180000c2200088020200823fffffd)))))) (.n (.n (.n (.n (.n (.l k35) (.l 0x7b007a74820002048a000a1482000204820002047e803e3c820002048600060c201008042020080bfffffe)) (.n (.l 0x60000300000000182000c0000000000000000000000182000c0020002020000823fffd29) (.l 0x180000c0020000820000823fffd6d))) (.n (.n (.l k35) (.l 0x1410006000000003000018000000000000000e0800300000000280000c4100404020400843fffffd)) (.n (.l k35) (.l 0x141004600000000300001800000000000000161004300000000382008e0202008022000a03fffffd)))) (.n (.n (.n (.l 0xa000030000000000000000000000060000300000000380000d0040400020400843ffffb9) (.l 0x60000300000000180000d001040042040080bfffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000d0020406020400863ffffb9) (.l 0x60000300000000180000d0020400820400823fffffd))) (.n (.n (.l 0x6000030000000000000010000400020400803fffeb9) (.l 0x60000300000000180000d0100404020400843fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000d0040404020400843ffffb9) (.l 0x60000300000000180000d0200408020400903fffffd))))) (.n (.n (.n (.n (.l k35) (.l 0x1410006000000003000018000000000000000a0800300000000180000c201008042020080bfffffd)) (.n (.l 0xc18006060000302060018183000c0000000060c00300000000103000c2020202020200823fffd29) (.l 0x1410046000000003000018000000000000000a0802300000000180000c2020200820200823fffffd))) (.n (.n (.l k35) (.l 0x100004020000803fffd69)) (.n (.l k35) (.l 0x200008020000803fffd69)))) (.n (.n (.n (.l 0xa0000300000000284000c0000000060000300000000184000e0200820022000a03ffffb9) (.l 0x60000300000000180000e001080042200080bfffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000e0020822022000a23ffffb9) (.l 0x60000300000000180000e0020800822000823fffffd))) (.n (.n (.l 0x6000030000000000000020000800022000803fffeb9) (.l 0x60000300000000180000e0100804022000883fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000e0200820022000a03ffffb9) (.l 0x60000300000000180000e0200808022000a03fffffd))))))) (.n (.n (.n (.n (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17))) (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17)))) (.n (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17))) (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17))))) (.n (.n (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17))) (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17)))) (.n (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17))) (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17)))))) (.n (.n (.n (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17))) (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17)))) (.n (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17))) (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17))))) (.n (.n (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17))) (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17)))) (.n (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17))) (.n (.n (.l k17) (.l k17)) (.n (.l k17) (.l k17)))))))))
+private def tr8 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x141000a0000000050400280000000141000a0a080050300001828200144100404040404043ffff59)) (.n (.l k1) (.l 0x1410046000000005040118000000014100460a0802303000018282008e0202008202020203ffff59)))) (.n (.n (.n (.l k28) (.l k46)) (.n (.l k28) (.l k47))) (.n (.n (.l k28) (.l 0x181800a0a0c0050300001820300141100044040404043ffffd9)) (.n (.l k28) (.l 0x18180460a0c02303000018203008c1200048202020203ffffd9))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0xa000030300001828200140100004000404043fffd59)) (.n (.l k1) (.l 0xa0000303000018282008c0200008002020203fffd59)))) (.n (.n (.n (.l k29) (.l k48)) (.n (.l k29) (.l k49))) (.n (.n (.l k29) (.l 0x1c200060a100030300001818400142100084040404043fffff9)) (.n (.l k29) (.l 0x1c200460a1002303000018184008c2200088202020203fffff9)))))) (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x1410006000000003000018000000014100060a080030300001828200144100404040404043fffff9)) (.n (.l k1) (.l 0x1410046000000003000018000000014100460a0802303000018282008e0202008202020203fffff9)))) (.n (.n (.n (.l k42) (.l 0xc0000600000000000000000000010010400404000003ffffe1)) (.n (.l k42) (.l 0xc0000600000000000000000000010020400808000003ffffe1))) (.n (.n (.l k42) (.l k96)) (.n (.l 0x820002048600060c820002047a180e147a1c121c8a2a1e0482241a048c3012050040404040404043ffff82) (.l 0xc000060a0000303000018282008d0200408082020203fffff9))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0xa000030300001828200140100004000404043fffd59)) (.n (.l k1) (.l 0xa0000303000018282008c0200008002020203fffd59)))) (.n (.n (.n (.l k43) (.l 0xc0000600000000000000000000020010800410000003ffffe1)) (.n (.l k43) (.l 0xc0000600000000000000000000020020800820000003ffffe1))) (.n (.n (.l k43) (.l 0xc000060a0000303000018282000e0100804100404043fffff9)) (.n (.l 0x60000300000000182000c14000060e0800305040018284000e0200820202020203ffffa1) (.l k97))))))) (.n (.n (.n (.n (.n (.n (.l 0x1c1000a0e0800503000018180000c1c1000a00000000704002800000000404040404100407fffffd) (.l 0x14100060000000030000180000000141000600000000300001800000000410040404100407fffffd)) (.n (.l 0x141000a0000000030000180000000141000a00000000000000000000000400040004100007fffcb5) (.l 0x14100460000000030000180000000141004600000000300001800000000420040804101007fffffd))) (.n (.n (.l 0x141000a0a08005030000182820014141000a00000000504002800000000404040404100407fffdb5) (.l 0x14100060000000030000180000000141000600000000300001800000004500044044104007fffffd)) (.n (.l 0x141000a0000000030000180000000141000a00000000000000000000000400040004100007fffcb5) (.l 0x14100460000000030000180000000141004600000000300001800000020600048204120007fffffd)))) (.n (.n (.n (.l 0xe0800300000000180000c0c0000600000000704001800000001004040404100407fffffd) (.l 0xc0000600000000300001800000001010040404100407fffffd)) (.n (.l 0xc0000600000000000000000000001000040004100007fffeb5) (.l 0xc0000600000000300001800000001020040804101007fffffd))) (.n (.n (.l 0x60000300000000182000c0c0000600000000304001800000001004040404100407ffffb5) (.l 0xc0000600000000300001800000001100044004104007fffffd)) (.n (.l 0xc0000600000000000000000000001000040004100007fffeb5) (.l 0xc0000600000000300001800000001200048004120007fffffd))))) (.n (.n (.n (.n (.l 0xac26363ca80e1e2c8e181e2c8600060c9e1c2234820002048a181a24820002040404040404100407fffffe) (.l 0x201800600000000500001800000001c1800600000000300001800000000410040404100407fffffd)) (.n (.l k36) (.l 0x201804600000000500001800000001c1804600000000300001800000001020100804101007fffffd))) (.n (.n (.l k36) (.l 0x242000600000000500001800000001c2000600000000300001800000004100404040104007fffffd)) (.n (.l k36) (.l 0x500001800000001c0000600000000300001800000000202008200120007fffdfd)))) (.n (.n (.n (.l 0xe0800300000000180000c0c0000600000000704001800000002004080410100407fffffd) (.l 0xc0000600000000300001800000002010080410100407fffffd)) (.n (.l 0xc0000600000000000000000000002000080010100007fffeb5) (.l 0xc0000600000000300001800000002020080810101007fffffd))) (.n (.n (.l 0x60000300000000182000c0c0000600000000304001800000002010080410100407ffffb5) (.l 0xc0000600000000300001800000002100084010104007fffffd)) (.n (.l 0x820002048a000a14820002047a803a348600060c820002047e401e1c820002042010080410100407ffffb6) (.l 0xc0000600000000300001800000002200088010120007fffffd)))))) (.n (.n (.n (.n (.n (.l 0x1c1000a0e0800507040028180000c1c1000a00000000704002800000000404040404100407fffffd) (.l 0x14100060000000030000180000000141000600000000300001800000000410040404100407fffffd)) (.n (.l k36) (.l 0x14100460000000030000180000000141004600000000300001800000000420100804101007fffffd))) (.n (.n (.l k36) (.l 0x14100060000000030000180000000141000600000000300001800000004100404040104007fffffd)) (.n (.l k36) (.l 0x14100460000000030000180000000141004600000000300001800000020202008200120007fffffd)))) (.n (.n (.n (.l 0xe0800300000000180000c140000600000000704001800000010004400404100407fffffd) (.l 0xc0000600000000300001800000010010400404100407fffffd)) (.n (.l 0x10000400000100007fffe95) (.l 0xc0000600000000300001800000010020400808101007fffffd))) (.n (.n (.l 0x10000400000100007fffe95) (.l 0xc0000600000000300001800000010100404040104007fffffd)) (.n (.l 0x60000300000000182000c14100060000000030a001800000010040404040104007ffff95) (.l 0xc0000600000000300001800000010200408080120007fffffd))))) (.n (.n (.n (.n (.l 0xc0424a5496262634a62c3a348600060cb6282e448200020494161e24820002040404040404100407fffffe) (.l 0x242000600000000500001800000001c2000600000000300001800000000410040404100407fffffd)) (.n (.l k36) (.l 0x300001800000000020000800101007fffd5d))) (.n (.n (.l k36) (.l 0x300001800000000100004000104007fffd5d)) (.n (.l k36) (.l 0x300001800000000200008000120007fffd5d)))) (.n (.n (.n (.l 0xe1000500000000180000c242000a00000000508002800000020004800404100407fffffd) (.l 0xc0000600000000300001800000020010800410100407fffffd)) (.n (.l 0x20000800000100007fffe95) (.l 0xc0000600000000300001800000020020800820101007fffffd))) (.n (.n (.l 0x20000800000100007fffe95) (.l 0xc0000600000000300001800000020100804100104007fffffd)) (.n (.l 0x60000300000000182000c140000600000000504001800000020200820200120007ffffb5) (.l 0xc0000600000000300001800000020200808200120007fffffd)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x141000a0000000000000000000000141000a00000000300001800000004100004040004003ffff49)) (.n (.l k1) (.l 0)))) (.n (.n (.n (.l k28) (.l k46)) (.n (.l k28) (.l k47))) (.n (.n (.l k28) (.l 0x182800a0a140050300001820500141100044044444047ffffd9)) (.n (.l k28) (.l 0x18280460a1402303000018205008c1200048212120213ffffd9))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k98)) (.n (.l k1) (.l k99)))) (.n (.n (.n (.l k29) (.l k48)) (.n (.l k29) (.l k49))) (.n (.n (.l k29) (.l 0)) (.n (.l k29) (.l 0)))))) (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x1410006000000003000018000000014100060e080030300001838400144100404040404043fffff9)) (.n (.l k1) (.l 0x14100460000000030000180000000141004616100430300001858a21160202008202020203fffff9)))) (.n (.n (.n (.l k42) (.l 0xc0000600000000000000000000010010400404000003ffffe1)) (.n (.l k42) (.l 0xc000060218003030c00180860015002040080808080bffffe1))) (.n (.n (.l k42) (.l k96)) (.n (.l 0x60000300000000182000c14100060214005030a001808600150040404040404043ffff81) (.l 0xc000060a0000303000018282008d0200408081020043fffff9))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k98)) (.n (.l k1) (.l k99)))) (.n (.n (.n (.l k43) (.l 0xc0000600000000000000000000020010800410000003ffffe1)) (.n (.l k43) (.l 0xc000060218003030c0018086000e0020800820202023ffffe1))) (.n (.n (.l k43) (.l 0xc000060a0000303000018282000e0100804100804203fffff9)) (.n (.l 0x60000300000000182000c14000060a0800305040018282000e0200820202020203ffffa1) (.l k97))))))) (.n (.n (.n (.n (.n (.n (.l 0x1c100860e0804303000018180000c1c100860000000070402180000000202020202020200bfffffd) (.l 0x1410046000000003000018000000014100460000000030000180000000201020042020080bfffffd)) (.n (.l 0) (.l 0x1410046000000003000018000000014100460000000030000180000000202020082020200bfffffd))) (.n (.n (.l 0x14100460a0802303000018282008c14100460000000050401180000000202020202020200bfffdb5) (.l 0x1410046000000003000018000000014100460000000030000180000000610020406020400bfffffd)) (.n (.l 0) (.l 0x1410046000000003000018000000014100460000000030000180000002220020822022000bfffffd)))) (.n (.n (.n (.l 0xe0804300000000180000c0c000060000000070402180000000102004200820200bfffffd) (.l 0xc000060000000030000180000000101004040820080bfffffd)) (.n (.l 0x160c02300000000280000c0c0000600000000a0601180000000100804080820200bfffffd) (.l 0xc000060000000030000180000000102004080820200bfffffd))) (.n (.n (.l 0x60000300000000182000c0c000060000000030400180000000100804200820200bffffb5) (.l 0xc000060000000030000180000000110004400820400bfffffd)) (.n (.l 0xc000060000000000000000000000100004000820000bfffeb5) (.l 0xc000060000000030000180000000120004800822000bfffffd))))) (.n (.n (.n (.n (.l 0xe0804300000000180000c00000000000000070402180000000002000200020200bfffd5d) (.l 0x30000180000000001000040020080bfffd5d)) (.n (.l k37) (.l 0x30000180000000002000080020200bfffd5d))) (.n (.n (.l k37) (.l 0x30000180000000010000400020400bfffd5d)) (.n (.l k37) (.l 0x30000180000000020000800022000bfffd5d)))) (.n (.n (.n (.l 0xe0804300000000180000c0c000060000000070402180000000202008202020200bfffffd) (.l 0xc000060000000030000180000000201008042020080bfffffd)) (.n (.l 0x160c04300000000280000c0c0000600000000a0602180000000202008202020200bfffffd) (.l 0xc000060000000030000180000000202008082020200bfffffd))) (.n (.n (.l 0x60000300000000182000c0c000060000000030400180000000202008202020200bffffb5) (.l 0xc000060000000030000180000000210008402020400bfffffd)) (.n (.l 0xa0000300000000284000c0c000060000000030800180000000202008202020200bffffb5) (.l 0xc000060000000030000180000000220008802022000bfffffd)))))) (.n (.n (.n (.n (.n (.l 0x1c100860e0804307040218180000c1c100860000000070402180000000202020202020200bfffffd) (.l 0x1410006000000003000018000000014100060000000030000180000000201008042020080bfffffd)) (.n (.l k37) (.l 0x1410046000000003000018000000014100460000000030000180000000202020082020200bfffffd))) (.n (.n (.l k37) (.l 0x1410006000000003000018000000014100060000000030000180000000410040404020400bfffffd)) (.n (.l k37) (.l 0x1410046000000003000018000000014100460000000030000180000002020200820022000bfffffd)))) (.n (.n (.n (.l 0xe0804300000000180000c14000060000000070402180000001002040202020200bfffffd) (.l 0xc000060000000030000180000001001040040420080bfffffd)) (.n (.l 0x1000040000020000bfffe95) (.l 0xc000060000000030000180000001002040080820200bfffffd))) (.n (.n (.l 0x1000040000020000bfffe95) (.l 0xc000060000000030000180000001010040404020400bfffffd)) (.n (.l 0x60000300000000182000c14100060000000030a00180000001004040404020400bffff95) (.l 0xc000060000000030000180000001020040808022000bfffffd))))) (.n (.n (.n (.n (.l 0xe0804300000000180000c00000000000000070402180000000002000200020200bfffd5d) (.l 0x7b007a74820002048a000a14820002047e803e3c820002048600060c82000204201008042020080bfffffe)) (.n (.l k37) (.l 0x30000180000000002000080020200bfffd5d))) (.n (.n (.l k37) (.l 0x30000180000000010000400020400bfffd5d)) (.n (.l k37) (.l 0x30000180000000020000800022000bfffd5d)))) (.n (.n (.n (.l 0xe1004300000000180000c24200860000000050802180000002002080202020200bfffffd) (.l 0xc000060000000030000180000002001080041020080bfffffd)) (.n (.l 0x2000080000020000bfffe95) (.l 0xc000060000000030000180000002002080082020200bfffffd))) (.n (.n (.l 0x2000080000020000bfffe95) (.l 0xc000060000000030000180000002010080410020400bfffffd)) (.n (.l 0x60000300000000182000c14000060000000050400180000002020082020022000bffffb5) (.l 0xc000060000000030000180000002020080820022000bfffffd)))))))))
+private def tr9 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x1c1000a00000000704002800000001c1000a0e0800503000018180000c4100404040404043fffffd)) (.n (.l k1) (.l 0x1c1008600000000704021800000001c100860e0804303000018180000e0202008202020203fffffd)))) (.n (.n (.n (.l k28) (.l k46)) (.n (.l k28) (.l k47))) (.n (.n (.l k28) (.l 0x14000060a0000303000018180000c1100044040404043fffffd)) (.n (.l k28) (.l 0x14000060a0000303000018180000c1200048202020203fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x3000018180000c0100004000004043fffd4d)) (.n (.l k1) (.l 0x3000018180000c0200008000020203fffd4d)))) (.n (.n (.n (.l k29) (.l k48)) (.n (.l k29) (.l k49))) (.n (.n (.l k29) (.l 0x3000018180000c2100084000004043ffffcd)) (.n (.l k29) (.l 0x3000018180000c2200088000020203ffffcd)))))) (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x1410006000000003000018000000014100060a0800303000018180000c4100404040404043fffffd)) (.n (.l k1) (.l 0x1410046000000003000018000000014100460a0802303000018180000e0202008202020203fffffd)))) (.n (.n (.n (.l k42) (.l 0xc0000606000030000000000000010010400404040003fffff1)) (.n (.l k42) (.l 0xc00006060000305000018280000d002040080808080bfffffd))) (.n (.n (.l k42) (.l k100)) (.n (.l 0x60000300000000182000c14100060a08003030a0018185000d0040404040404043ffff81) (.l 0xc00006060000303000018180000d0200408080820203fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x3000018180000c0100004000004043fffd4d)) (.n (.l k1) (.l 0x3000018180000c0200008000020203fffd4d)))) (.n (.n (.n (.l k43) (.l 0xc0000606000030000000000000020010800410100003fffff1)) (.n (.l k43) (.l 0xc00006060000305000018280000e0020800820202023fffffd))) (.n (.n (.l k43) (.l 0xc00006060000303000018180000e0100804101004043fffffd)) (.n (.l 0x60000300000000182000c14000060a0000305040018282000e0200820202020203ffffb1) (.l k101))))))) (.n (.n (.n (.n (.n (.n (.l k30) (.l 0x14100060000000030000180000000141000600000000300001800000000410040441004043fffffd)) (.n (.l k30) (.l 0x14100460000000030000180000000141004600000000300001800000000820080901010043fffffd))) (.n (.n (.l k30) (.l 0x14100060000000030000180000000141000600000000300001800000004100404041004043fffffd)) (.n (.l k30) (.l 0x14100460000000030000180000000141004600000000300001800000020200808201020043fffffd)))) (.n (.n (.n (.l 0xc0000600000000000000000000001000040041000043fffeb5) (.l 0xc0000600000000300001800000001010040441004043fffffd)) (.n (.l 0xe0800300000000180000c0c0000600000000704001800000001004040441004043fffffd) (.l 0xc0000600000000300001800000001020040841010043fffffd))) (.n (.n (.l 0x6000030000000000000000c0000600000000000000000000001040040041000043ffffb5) (.l 0xc0000600000000300001800000001100044041004043fffffd)) (.n (.l 0xc0000600000000000000000000001000040041000043fffeb5) (.l 0xc0000600000000300001800000001200048041020043fffffd))))) (.n (.n (.n (.n (.l k30) (.l 0x300001800000000010000401004043fffd5d)) (.n (.l k30) (.l 0x300001800000000020000801010043fffd5d))) (.n (.n (.l k30) (.l 0x300001800000000100004001004043fffd5d)) (.n (.l k30) (.l 0x300001800000000200008001020043fffd5d)))) (.n (.n (.n (.l 0xc0000600000000000000000000002000080101000043fffeb5) (.l 0xc0000600000000300001800000002010080501004043fffffd)) (.n (.l 0xe0802300000000180000c0c0000600000000704011800000002008080901010043fffffd) (.l 0xc0000600000000300001800000002020080901010043fffffd))) (.n (.n (.l 0x6000030000000000000000c0000600000000000000000000002100080101000043ffffb5) (.l 0xc0000600000000300001800000002100084101004043fffffd)) (.n (.l 0xa0000300000000184000c0c0000600000000510001800000002100090901010843ffffb5) (.l 0xc0000600000000300001800000002200088101020043fffffd)))))) (.n (.n (.n (.n (.n (.l k30) (.l 0x14100060000000030000180000000141000600000000300001800000004410400445004043fffffd)) (.n (.l k30) (.l 0x14100460000000030000180000000141004600000000300001800000010821000909010043fffffd))) (.n (.n (.l k30) (.l 0x14100060000000030000180000000141000600000000300001800000004100404041004043fffffd)) (.n (.l k30) (.l 0x14100460000000030000180000000141004600000000300001800000020202008201020043fffffd)))) (.n (.n (.n (.l 0x10000400001000043fffe95) (.l 0xc0000600000000300001800000010010400405004043fffffd)) (.n (.l 0x120c00300000000180000c140000600000000a06001800000010040404041004043fffffd) (.l 0xc0000600000000300001800000010020400809010043fffffd))) (.n (.n (.l 0x10000400001000043fffe95) (.l 0xc0000600000000300001800000010100404041004043fffffd)) (.n (.l 0x60000300000000182000c14100060000000030a001800000010040404041004043ffff95) (.l 0xc0000600000000300001800000010200408081020043fffffd))))) (.n (.n (.n (.n (.l k30) (.l 0x2c3000600000000500001800000001c3000600000000300001800000004010400405004043fffffd)) (.n (.l k30) (.l 0x300001800000000020000801010043fffd5d))) (.n (.n (.l k30) (.l 0x300001800000000100004001004043fffd5d)) (.n (.l k30) (.l 0x300001800000000200008001020043fffd5d)))) (.n (.n (.n (.l 0x20000800001000043fffe95) (.l 0xc0000600000000300001800000020010800411004043fffffd)) (.n (.l 0x180000c000000000000000000000000000020000808001000043fffed5) (.l 0xc0000600000000300001800000020020800821010043fffffd))) (.n (.n (.l 0x20000800001000043fffe95) (.l 0xc0000600000000300001800000020100804101004043fffffd)) (.n (.l 0x60000300000000182000c140000600000000504001800000020200820201020043ffffb5) (.l 0xc0000600000000300001800000020200808201020043fffffd)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x141000a0000000000000000000000141000a00000000300001800000004100004040004003ffff49)) (.n (.l k1) (.l 0)))) (.n (.n (.n (.l k28) (.l k46)) (.n (.l k28) (.l k47))) (.n (.n (.l k28) (.l 0x14000060a0000303000018180000c1100044004404007fffffd)) (.n (.l k28) (.l 0x14000060a0000303000018180000c1200048012020013fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k98)) (.n (.l k1) (.l k99)))) (.n (.n (.n (.l k29) (.l k48)) (.n (.l k29) (.l k49))) (.n (.n (.l k29) (.l 0x3000018180000c210008400000400bffffcd)) (.n (.l k29) (.l 0x3000018180000c2200088000020023ffffcd)))))) (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x1410006000000003000018000000014100060e0800303000018280000c4100404040404043fffffd)) (.n (.l k1) (.l 0x141004600000000300001800000001410046161004303000018382008e0202008202020203fffffd)))) (.n (.n (.n (.l k91) (.l 0xc0000606000030000000000000010010400404400003fffff1)) (.n (.l 0x82000204960c1204820002048e080a1492080e1c8600060c9218160486100e050040404040404043fffe92) (.l 0xc00006060000305000018280000d002040080840400bfffffd))) (.n (.n (.l k91) (.l k100)) (.n (.l 0x60000300000000182000c14100060600003030a0018182000d0040404040404043ffff91) (.l 0xc00006060000303000018180000d0200408080420103fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k98)) (.n (.l k1) (.l k99)))) (.n (.n (.n (.l k92) (.l 0xc0000606000030000000000000020010800412000003fffff1)) (.n (.l 0x182000c0000000060000300000000182000e0000820002000203fffe91) (.l 0xc00006060000305000018280000e0020800822020023fffffd))) (.n (.n (.l k92) (.l 0xc00006060000303000018180000e0100804102004083fffffd)) (.n (.l 0x60000300000000182000c1400006060000305040018182000e0200820202020203ffffb1) (.l k101))))))) (.n (.n (.n (.n (.n (.n (.l k32) (.l 0x14100460000000030000180000000141004600000000300001800000001010100482008083fffffd)) (.n (.l k32) (.l 0x14100460000000030000180000000141004600000000300001800000002020200a02020083fffffd))) (.n (.n (.l k32) (.l 0x14100460000000030000180000000141004600000000300001800000004101004042004083fffffd)) (.n (.l k32) (.l 0x14100460000000030000180000000141004600000000300001800000020202008202020083fffffd)))) (.n (.n (.n (.l 0xc0000600000000000000000000001000040082000083fffeb5) (.l 0xc0000600000000300001800000001010040482008083fffffd)) (.n (.l 0xe0804300000000180000c0c0000600000000704021800000001010041082008083fffffd) (.l 0xc0000600000000300001800000001020040882020083fffffd))) (.n (.n (.l 0x60000300000000184000c0c0000600000000308001800000001080048082008083ffffb5) (.l 0xc0000600000000300001800000001100044082004083fffffd)) (.n (.l 0xc0000600000000000000000000001000040082000083fffeb5) (.l 0xc0000600000000300001800000001200048082020083fffffd))))) (.n (.n (.n (.n (.l k32) (.l 0x300001800000000010000402008083fffd5d)) (.n (.l k32) (.l 0x300001800000000020000802020083fffd5d))) (.n (.n (.l k32) (.l 0x300001800000000100004002004083fffd5d)) (.n (.l k32) (.l 0x300001800000000200008002020083fffd5d)))) (.n (.n (.n (.l 0xc0000600000000000000000000002000080202000083fffeb5) (.l 0xc0000600000000300001800000002010080602008083fffffd)) (.n (.l 0xe0804300000000180000c0c0000600000000704021800000002020082202020083fffffd) (.l 0xc0000600000000300001800000002020080a02020083fffffd))) (.n (.n (.l 0x60000300000000184000c0c00006000000003080018000000022000a0202020083ffffb5) (.l 0xc0000600000000300001800000002100084202004083fffffd)) (.n (.l 0xa0000300000000184000c0c00006000000007080018000000022000a2202020083ffffb5) (.l 0xc0000600000000300001800000002200088202020083fffffd)))))) (.n (.n (.n (.n (.n (.l k32) (.l 0x14100060000000030000180000000141000600000000300001800000009010800492008083fffffd)) (.n (.l k32) (.l 0x14100460000000030000180000000141004600000000300001800000022022000a22020083fffffd))) (.n (.n (.l k32) (.l 0x14100060000000030000180000000141000600000000300001800000004100404042004083fffffd)) (.n (.l k32) (.l 0x14100460000000030000180000000141004600000000300001800000020202008202020083fffffd)))) (.n (.n (.n (.l 0x10000400002000083fffe95) (.l 0xc0000600000000300001800000010010400406008083fffffd)) (.n (.l 0x120c04300000000180000c140000600000000a06021800000010040410102010083fffffd) (.l 0xc000060000000030000180000001002040080a020083fffffd))) (.n (.n (.l 0x10000400002000083fffe95) (.l 0xc0000600000000300001800000010100404042004083fffffd)) (.n (.l 0x60000300000000182000c14100060000000030a001800000010040404042004083ffff95) (.l 0xc0000600000000300001800000010200408082020083fffffd))))) (.n (.n (.n (.n (.l k32) (.l 0x500001800000001c0000600000000300001800000000010800412008083fffdfd)) (.n (.l k32) (.l 0x300001800000000020000802020083fffd5d))) (.n (.n (.l k32) (.l 0x300001800000000100004002004083fffd5d)) (.n (.l k32) (.l 0x300001800000000200008002020083fffd5d)))) (.n (.n (.n (.l 0x20000800002000083fffe95) (.l 0xc0000600000000300001800000020010800412008083fffffd)) (.n (.l 0x180000c000000000000000000000000000020000820002000083fffed5) (.l 0xc0000600000000300001800000020020800822020083fffffd))) (.n (.n (.l 0x20000800002000083fffe95) (.l 0xc0000600000000300001800000020100804102004083fffffd)) (.n (.l 0x60000300000000182000c140000600000000504001800000020200820202020083ffffb5) (.l 0xc0000600000000300001800000020200808202020083fffffd)))))))))
+private def tr10 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k40) (.l k68)) (.n (.l k40) (.l k69))) (.n (.n (.l k33) (.l k70)) (.n (.l k33) (.l k71)))) (.n (.n (.n (.l k40) (.l k68)) (.n (.l k40) (.l k69))) (.n (.n (.l 0x1000040100004003fffea9) (.l k70)) (.n (.l 0) (.l k71))))) (.n (.n (.n (.n (.l k40) (.l k68)) (.n (.l k40) (.l k69))) (.n (.n (.l k33) (.l k70)) (.n (.l k33) (.l k71)))) (.n (.n (.n (.l k40) (.l k68)) (.n (.l k40) (.l k69))) (.n (.n (.l 0x2000080100004003fffea9) (.l k70)) (.n (.l 0x60000300000000182000c00000000a0800300000000087100c210009090108410bffffa9) (.l k71)))))) (.n (.n (.n (.n (.n (.l k40) (.l k68)) (.n (.l k40) (.l k69))) (.n (.n (.l k33) (.l k70)) (.n (.l k33) (.l k71)))) (.n (.n (.n (.l k40) (.l k68)) (.n (.l k40) (.l k69))) (.n (.n (.l 0x10000400100004003fffea9) (.l k70)) (.n (.l 0x820002048600060c820002047a180e14820002047a1c121c820002048c301e050040404100404043ffffaa) (.l k71))))) (.n (.n (.n (.n (.l k40) (.l k68)) (.n (.l k40) (.l k69))) (.n (.n (.l k33) (.l k70)) (.n (.l k33) (.l k71)))) (.n (.n (.n (.l k40) (.l k68)) (.n (.l k40) (.l k69))) (.n (.n (.l 0x20000800100004003fffea9) (.l k70)) (.n (.l 0x60000300000000182000c00000000a0800300000000184000e0200820102004203ffffa9) (.l k71))))))) (.n (.n (.n (.n (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18))) (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18)))) (.n (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18))) (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18))))) (.n (.n (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18))) (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18)))) (.n (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18))) (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18)))))) (.n (.n (.n (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18))) (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18)))) (.n (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18))) (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18))))) (.n (.n (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18))) (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18)))) (.n (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18))) (.n (.n (.l k18) (.l k18)) (.n (.l k18) (.l k18)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k41) (.l k41)) (.n (.l k41) (.l k41))) (.n (.n (.l k41) (.l k41)) (.n (.l k41) (.l k41)))) (.n (.n (.n (.l k72) (.l k72)) (.n (.l k72) (.l k72))) (.n (.n (.l k72) (.l k72)) (.n (.l k72) (.l k72))))) (.n (.n (.n (.n (.l k41) (.l k41)) (.n (.l k41) (.l k41))) (.n (.n (.l k41) (.l k41)) (.n (.l k41) (.l k41)))) (.n (.n (.n (.l k73) (.l k73)) (.n (.l k73) (.l k73))) (.n (.n (.l k73) (.l k73)) (.n (.l k73) (.l k73)))))) (.n (.n (.n (.n (.n (.l k102) (.l 0x10000500004001fdfd69)) (.n (.l k102) (.l 0x20000900004001fdfd69))) (.n (.n (.l k33) (.l 0x3000018000000000000000a0000300000000284000c0100404100404041fdfdf9)) (.n (.l k33) (.l 0x1410046000000003000018000000000000000a000030000000028620160202008102004203fffff9)))) (.n (.n (.n (.l k74) (.l k74)) (.n (.l k74) (.l k74))) (.n (.n (.l k74) (.l k74)) (.n (.l k74) (.l k74))))) (.n (.n (.n (.n (.l k102) (.l 0x3000018000000000000000a0000300000000284000c0010400500404041fdfdf9)) (.n (.l k102) (.l 0x3000018000000000000000a0000300000000284000c0021000901004101fdfdf9))) (.n (.n (.l k33) (.l 0x100004100004001fdfd69)) (.n (.l k33) (.l 0x200008100004003fffd69)))) (.n (.n (.n (.l k75) (.l k75)) (.n (.l k75) (.l k75))) (.n (.n (.l k75) (.l k75)) (.n (.l k75) (.l k75))))))) (.n (.n (.n (.n (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19))) (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19)))) (.n (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19))) (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19))))) (.n (.n (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19))) (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19)))) (.n (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19))) (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19)))))) (.n (.n (.n (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19))) (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19)))) (.n (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19))) (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19))))) (.n (.n (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19))) (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19)))) (.n (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19))) (.n (.n (.l k19) (.l k19)) (.n (.l k19) (.l k19)))))))))
+private def tr11 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k33) (.l 0xc000060000000000000000000000000000000000000000000000000000410000500004003ffff69)) (.n (.l k33) (.l 0xc000060000000000000000000000000000000000000000000000000000820000900004003ffff69))) (.n (.n (.l k33) (.l 0xc00006000000007040018000000000000000e0800300000000180000c4100404100404043fffffd)) (.n (.l k33) (.l 0xc00006000000007040218000000000000000e0804300000000180000c8202008102004203fffffd)))) (.n (.n (.n (.l 0x1000040100004003fffea9) (.l 0x1010040500004003ffffe9)) (.n (.l 0x600003000000000000000000000000000000000000000000001004040100004003ffffa9) (.l 0x1020040900004003ffffe9))) (.n (.n (.l 0x1000040100004003fffea9) (.l 0xa0000300000000180000c1100044100404043fffffd)) (.n (.l 0) (.l 0xa0000300000000180000c1200048102004203fffffd))))) (.n (.n (.n (.n (.l k33) (.l 0x10000500004003fffd69)) (.n (.l k33) (.l 0x20000900004003fffd69))) (.n (.n (.l k33) (.l 0x180000c0100004100004043fffd6d)) (.n (.l k33) (.l 0x180000c0200008100004203fffd6d)))) (.n (.n (.n (.l 0x2000080100004003fffea9) (.l 0x2010080500004003ffffe9)) (.n (.l 0x600003000000000000000000000000000000000000000000002008080100004003ffffa9) (.l 0x2020080900004003ffffe9))) (.n (.n (.l 0x2000080100004003fffea9) (.l 0x180000c2100084100004043ffffed)) (.n (.l 0x60000300000000182000c0000000000000000000000284000c210009090000410bffffa9) (.l 0x180000c2200088100004203ffffed)))))) (.n (.n (.n (.n (.n (.l k33) (.l 0x10000500004003fffd69)) (.n (.l k33) (.l 0x20000900004003fffd69))) (.n (.n (.l k33) (.l 0x1410006000000003000018000000000000000a0800300000000180000c4100404100404043fffffd)) (.n (.l k33) (.l 0x1410046000000003000018000000000000000a0802300000000180000e0202008102004203fffffd)))) (.n (.n (.n (.l 0x10000400100004003fffea9) (.l 0x6000030000000000000010010400500044003fffff9)) (.n (.l 0x600003000000000000000000000000000000000000000000010040400100004003ffffa9) (.l 0x60000300000000280000d002040090008400bfffffd))) (.n (.n (.l 0x10000400100004003fffea9) (.l 0x60000300000000180000d0100404100404043fffffd)) (.n (.l 0x60000300000000182000c00000000a0800300000000185000d0040404100404043ffffa9) (.l 0x60000300000000180000d0200408100804203fffffd))))) (.n (.n (.n (.n (.l k33) (.l 0x1c20006000000003000018000000000000000a100030000000000000004010400500044003fffff9)) (.n (.l k33) (.l 0x1c20046000000003000018000000000000000a1002300000000384008d002100090008400bfffffd))) (.n (.n (.l k33) (.l 0x180000c0100004100004043fffd6d)) (.n (.l k33) (.l 0x180000c0200008100004203fffd6d)))) (.n (.n (.n (.l 0x20000800100004003fffea9) (.l 0x6000030000000000000020010800500104003fffff9)) (.n (.l 0x60000300000000203000c00000000a0000300000000283000e0080820100804083ffffb9) (.l 0x60000300000000280000e0020800900204023fffffd))) (.n (.n (.l 0x20000800100004003fffea9) (.l 0x60000300000000180000e0100804101004043fffffd)) (.n (.l 0x60000300000000182000c00000000a0000300000000282000e0200820102004203ffffb9) (.l 0x60000300000000180000e0200808102004203fffffd))))))) (.n (.n (.n (.n (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20))) (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20)))) (.n (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20))) (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20))))) (.n (.n (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20))) (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20)))) (.n (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20))) (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20)))))) (.n (.n (.n (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20))) (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20)))) (.n (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20))) (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20))))) (.n (.n (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20))) (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20)))) (.n (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20))) (.n (.n (.l k20) (.l k20)) (.n (.l k20) (.l k20)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k33) (.l 0xc00006000000007040018000000000000000e0800300000000180000c0410040500404043fffffd)) (.n (.l k33) (.l 0xc00006000000007040218000000000000000e0804300000000180000c0820080901004103fffffd))) (.n (.n (.l k33) (.l 0xc000060000000000000000000000000000000000000000000000000004100004100004003ffff69)) (.n (.l k33) (.l 0xc0000600000000a06011800000000000000160c02300000000280000c8202008100804083fffffd)))) (.n (.n (.n (.l 0x6000030000000000000001000040100404003fffeb9) (.l 0x60000300000000180000c1010040500404043fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c1004040500404043ffffb9) (.l 0x60000300000000180000c1020040900404103fffffd))) (.n (.n (.l 0x6000030000000000000001000040100404003fffeb9) (.l 0x60000300000000180000c1100044100404007fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c1040044500404047ffffb9) (.l 0x60000300000000180000c1200048100404013fffffd))))) (.n (.n (.n (.n (.l k33) (.l 0x180000c0010000500004043fffd6d)) (.n (.l k33) (.l 0x180000c0020000900004103fffd6d))) (.n (.n (.l k33) (.l 0x100004100004003fffd69)) (.n (.l k33) (.l 0x200008100004003fffd69)))) (.n (.n (.n (.l 0x6000030000000000000002000080101004003fffeb9) (.l 0x60000300000000180000c2010080501004043fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c2008080901004103ffffb9) (.l 0x60000300000000180000c2020080901004103fffffd))) (.n (.n (.l 0xa000030000000000000000000000060000300000000380000c210008010100400bffffb9) (.l 0x60000300000000180000c210008410100400bfffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c210009090100410bffffb9) (.l 0x60000300000000180000c2200088101004023fffffd)))))) (.n (.n (.n (.n (.n (.l k33) (.l 0x1c2000600000000500001800000000000000121000300000000180000c4410400500404043fffffd)) (.n (.l k33) (.l 0x180000c0020000900004103fffd6d))) (.n (.n (.l k33) (.l 0x1410006000000003000018000000000000000e0800300000000280000c4100404100404043fffffd)) (.n (.l k33) (.l 0x141004600000000300001800000000000000161004300000000382008e0202008102004203fffffd)))) (.n (.n (.n (.l 0x6000030000000000000010000400100404003fffeb9) (.l 0x60000300000000180000d0010400500404043fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000d0040404100404043ffffb9) (.l 0x60000300000000180000d0020400900404103fffffd))) (.n (.n (.l 0x6000030000000000000010000400100404003fffeb9) (.l 0x60000300000000180000d0100404100404043fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000d0040404100404043ffffb9) (.l 0x60000300000000180000d0200408100404103fffffd))))) (.n (.n (.n (.n (.l k33) (.l 0x1c20006000000003000018000000000000000e1000300000000180000c4010400500404043fffffd)) (.n (.l k33) (.l 0x1c20046000000003000018000000000000000e1002300000000180000d0021000901004103fffffd))) (.n (.n (.l k33) (.l 0x100004100004003fffd69)) (.n (.l k33) (.l 0x200008100004003fffd69)))) (.n (.n (.n (.l 0x6000030000000000000020000800102004003fffeb9) (.l 0x60000300000000180000e0010800502004043fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000e0080820102004203ffffb9) (.l 0x60000300000000180000e0020800902004103fffffd))) (.n (.n (.l 0x6000030000000000000020000800102004003fffeb9) (.l 0x60000300000000180000e0100804102004083fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000e0200820102004203ffffb9) (.l 0x60000300000000180000e0200808102004203fffffd))))))) (.n (.n (.n (.n (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21))) (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21)))) (.n (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21))) (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21))))) (.n (.n (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21))) (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21)))) (.n (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21))) (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21)))))) (.n (.n (.n (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21))) (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21)))) (.n (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21))) (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21))))) (.n (.n (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21))) (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21)))) (.n (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21))) (.n (.n (.l k21) (.l k21)) (.n (.l k21) (.l k21)))))))))
+private def tr12 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l k28) (.l k46)) (.n (.l k28) (.l k47))) (.n (.n (.l k28) (.l 0x140000600000000300001800000001100044004000403ffffe9)) (.n (.l k28) (.l 0x140000600000000300001800000001200048010001003ffffe9))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l k29) (.l k48)) (.n (.l k29) (.l k49))) (.n (.n (.l k29) (.l 0x300001800000002100084000000803ffffc9)) (.n (.l k29) (.l 0x300001800000002200088000002003ffffc9)))))) (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x141000600000000300001800000001c100060e080030500001838200144100404040404043fffff9)) (.n (.l k1) (.l 0x141004600000000300001800000002c20086121004307040118384010e0202008202020203fffff9)))) (.n (.n (.n (.l k103) (.l 0xc000060a000030000000000000010010400440040003ffffe1)) (.n (.l 0x6080050000000000000000c0000600000000304002800000010040400040004003fffea1) (.l 0xc000060e00003050000183880015002040084008400bfffff9))) (.n (.n (.l k103) (.l k96)) (.n (.l 0x820002048600060c820002047a180e148600060c82241a047a180e14883012050040404040404043ffffa2) (.l 0xc000060a0000303000018282008d0200408040810203fffff9))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l k104) (.l 0xc000060a000030000000000000020010800600100003ffffe1)) (.n (.l 0x8200020490080a14820002048c1a16048600060c9e1012248e0e0e049a221e060200820202020203fffea2) (.l 0xc000060e0000305000018388008e0020800a00220023fffff9))) (.n (.n (.l k104) (.l 0xc000060a0000303000018282000e0100804201008043fffff9)) (.n (.l 0x60000300000000182000c0c000060a0800303040018184000e0200820202020203ffffa1) (.l k97))))))) (.n (.n (.n (.n (.n (.n (.l 0x3000018180000c000000000000000000000000000000000040400100007fffcd5) (.l 0x30000180000000000000000000000000000000000000010040400100007fffdd5)) (.n (.l 0x30000180000000000000000000000000000000000000000040000100007fffc95) (.l 0x30000180000000000000000000000000000000000000020040800100007fffdd5))) (.n (.n (.l 0xa00003030000182820014000000000000000000000000000000004040400100007fffd95) (.l 0x1c200060000000030000180000000242000600000000500001800000000500044004100407fffffd)) (.n (.l 0x30000180000000000000000000000000000000000000000040000100007fffc95) (.l 0x30000180000000000000000000000000000000000000200048000100007fffdd5)))) (.n (.n (.n (.l 0x180000c000000000000000000000000000001000040400100007fffed5) (.l 0x1010040400100007ffffd5)) (.n (.l 0x1000040000100007fffe95) (.l 0x1020040800100007ffffd5))) (.n (.n (.l 0x60000300000000182000c000000000000000000000000000001004040400100007ffff95) (.l 0x140000600000000300001800000001100044004100407fffffd)) (.n (.l 0x1000040000100007fffe95) (.l 0x140000600000000300001800000001200048010101007fffffd))))) (.n (.n (.n (.n (.l 0x180000c000000000000000000000000000000000000400100007fffc55) (.l 0x10000400100007fffd55)) (.n (.l k36) (.l 0x20000800100007fffd55))) (.n (.n (.l k36) (.l 0x100004000100007fffd55)) (.n (.l k36) (.l 0x200008000100007fffd55)))) (.n (.n (.n (.l 0x180000c000000000000000000000000000002000080400100007fffed5) (.l 0x2010080400100007ffffd5)) (.n (.l 0x2000080000100007fffe95) (.l 0x2020080800100007ffffd5))) (.n (.n (.l 0x60000300000000182000c000000000000000000000000000002010080400100007ffff95) (.l 0x300001800000002100084000100807ffffdd)) (.n (.l 0x2000080000100007fffe95) (.l 0x300001800000002200088000102007ffffdd)))))) (.n (.n (.n (.n (.n (.l 0x1c1000a000000005000018180000c000000000000000000000000000000400040400100007fffed5) (.l 0x14100060000000030000180000000000000000000000000000000000000410040400100007ffffd5)) (.n (.l k36) (.l 0x14100460000000030000180000000000000000000000000000000000000420100800100007ffffd5))) (.n (.n (.l k36) (.l 0x141000600000000300001800000001c1000600000000500001800000004100404040104007fffffd)) (.n (.l k36) (.l 0x141004600000000300001800000002c2008600000000704011800000020202008200120007fffffd)))) (.n (.n (.n (.l 0xe0000300000000180000c0c0000600000000000000000000010004400440100007fffef5) (.l 0xc0000600000000000000000000010010400440100007fffff5)) (.n (.l 0x2100050000000018400140c0000600000000108002800000010040404040104007fffeb5) (.l 0xc0000600000000500001800000010020400840104007fffffd))) (.n (.n (.l 0xc0000600000000000000000000010000400040100007fffeb5) (.l 0xc0000600000000300001800000010100404040104007fffffd)) (.n (.l 0x60000300000000182000c0c0000600000000304001800000010040404040104007ffffb5) (.l 0xc0000600000000300001800000010200408040110007fffffd))))) (.n (.n (.n (.n (.l 0x180000c000000000000000000000000000000000000400100007fffc55) (.l 0x10000400100007fffd55)) (.n (.l k36) (.l 0x20000800100007fffd55))) (.n (.n (.l k36) (.l 0x100004000100007fffd55)) (.n (.l k36) (.l 0x200008000100007fffd55)))) (.n (.n (.n (.l 0x180000c0c0000600000000000000000000020000800600100007fffef5) (.l 0xc0000600000000000000000000020010800600100007fffff5)) (.n (.l 0x21000300000000184000c0c0000600000000108001800000020200820200120007fffeb5) (.l 0xc0000600000000500001800000020020800a00120007fffffd))) (.n (.n (.l 0xc0000600000000000000000000020000800200100007fffeb5) (.l 0xc0000600000000300001800000020100804200108007fffffd)) (.n (.l 0x60000300000000182000c0c0000600000000304001800000020200820200120007ffffb5) (.l 0xc0000600000000300001800000020200808200120007fffffd)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l k28) (.l k46)) (.n (.l k28) (.l k47))) (.n (.n (.l k28) (.l 0x140000612000030300001838400141100044004040407fffff9)) (.n (.l k28) (.l 0x1400006120000303000018384008c1200048010101013fffff9))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l k29) (.l k48)) (.n (.l k29) (.l k49))) (.n (.n (.l k29) (.l 0x300001800000002100084000000803ffffc9)) (.n (.l k29) (.l 0x300001800000002200088000002003ffffc9)))))) (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x141000600000000300001800000001c1000612080030500001848400144100404040404043fffff9)) (.n (.l k1) (.l 0x141004600000000300001800000002c2008622180630704011888c21960202008202020203fffff9)))) (.n (.n (.n (.l 0xc000060a000030000000018200150000400040400043fffea1) (.l 0xc000060a000030000000018200150010400440400043ffffe1)) (.n (.l 0x40c0050000000018300140c00006040c0050306002818300150040404040404043fffea1) (.l 0xc000060e000030500001838200150020400840404043fffff9))) (.n (.n (.l 0xc000060a000030000000018200150000400040400043fffea1) (.l k96)) (.n (.l 0x60000300000000182000c0c0000606080030304001818200150040404040404043ffffa1) (.l 0xc000060a0000303000018282008d0200408040410043fffff9))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l 0xc000060a0000300000000182000e0000800202000203fffea1) (.l 0xc000060a0000300000000182000e0010800602000203ffffe1)) (.n (.l 0x40c00300000000183000c0c00006040c00303060018183000e0200820202020203fffea1) (.l 0xc000060e0000305000018382008e0020800a02020203fffff9))) (.n (.n (.l 0xc000060a0000300000000182000e0000800202000203fffea1) (.l 0xc000060a0000303000018282000e0100804202008203fffff9)) (.n (.l 0x60000300000000182000c0c00006060800303040018182000e0200820202020203ffffa1) (.l k97))))))) (.n (.n (.n (.n (.n (.n (.l 0x3000018180000c00000000000000000000000000000000020200020000bfffcd5) (.l 0x3000018000000000000000000000000000000000000001020040020000bfffdd5)) (.n (.l 0x3000018000000000000000000000000000000000000000020000020000bfffc95) (.l 0x3000018000000000000000000000000000000000000002020080020000bfffdd5))) (.n (.n (.l 0xa0000303000018282008c00000000000000000000000000000002020200020000bfffd95) (.l 0x1c00006000000003000018000000000000000000000050000180000000210020400020200bffffdd)) (.n (.l 0x3000018000000000000000000000000000000000000000020000020000bfffc95) (.l 0x3000018000000000000000000000000000000000000020020800020000bfffdd5)))) (.n (.n (.n (.l 0x180000c00000000000000000000000000000100004200020000bfffed5) (.l 0x101004040020000bffffd5)) (.n (.l 0x100004000020000bfffe95) (.l 0x102004080020000bffffd5))) (.n (.n (.l 0x60000300000000182000c00000000000000000000000000000100804200020000bffff95) (.l 0x14000060000000030000180000000110004400420040bfffffd)) (.n (.l 0x100004000020000bfffe95) (.l 0x14000060000000030000180000000120004801020100bfffffd))))) (.n (.n (.n (.n (.l 0x180000c00000000000000000000000000000000000200020000bfffc55) (.l 0x1000040020000bfffd55)) (.n (.l k37) (.l 0x2000080020000bfffd55))) (.n (.n (.l k37) (.l 0x10000400020000bfffd55)) (.n (.l k37) (.l 0x20000800020000bfffd55)))) (.n (.n (.n (.l 0x180000c00000000000000000000000000000200008200020000bfffed5) (.l 0x201008040020000bffffd5)) (.n (.l 0x200008000020000bfffe95) (.l 0x202008080020000bffffd5))) (.n (.n (.l 0x60000300000000182000c00000000000000000000000000000202008200020000bffff95) (.l 0x30000180000000210008400020080bffffdd)) (.n (.l 0x200008000020000bfffe95) (.l 0x30000180000000220008800020200bffffdd)))))) (.n (.n (.n (.n (.n (.l 0x1c10086000000005000018180000c00000000000000000000000000000200020200020000bfffed5) (.l 0x1410006000000003000018000000000000000000000000000000000000201008040020000bffffd5)) (.n (.l k37) (.l 0x1410046000000003000018000000000000000000000000000000000000202020080020000bffffd5))) (.n (.n (.l k37) (.l 0x141000600000000300001800000001c100060000000050000180000000410040404020400bfffffd)) (.n (.l k37) (.l 0x141004600000000300001800000002c200860000000070401180000002020200820022000bfffffd)))) (.n (.n (.n (.l 0x161004300000000180000c0c0000600000000b0802180000001002040204020400bfffffd) (.l 0xc000060000000000000000000001001040044020000bfffff5)) (.n (.l 0x120800300000000280000c0c000060000000090400180000001004040404020400bfffffd) (.l 0xc000060000000050000180000001002040084020400bfffffd))) (.n (.n (.l 0xc000060000000000000000000001000040004020000bfffeb5) (.l 0xc000060000000030000180000001010040404020400bfffffd)) (.n (.l 0x60000300000000182000c0c000060000000030400180000001004040404020400bffffb5) (.l 0xc000060000000030000180000001020040804021000bfffffd))))) (.n (.n (.n (.n (.l 0x180000c00000000000000000000000000000000000200020000bfffc55) (.l 0x1000040020000bfffd55)) (.n (.l k37) (.l 0x2000080020000bfffd55))) (.n (.n (.l k37) (.l 0x10000400020000bfffd55)) (.n (.l k37) (.l 0x20000800020000bfffd55)))) (.n (.n (.n (.l 0x180000c0c000060000000070000180000002000080220022000bfffefd) (.l 0xc000060000000000000000000002001080060020000bfffff5)) (.n (.l 0x120804300000000280000c0c000060000000090402180000002020082020022000bfffffd) (.l 0xc0000600000000500001800000020020800a0022000bfffffd))) (.n (.n (.l 0xc000060000000000000000000002000080020020000bfffeb5) (.l 0xc000060000000030000180000002010080420020800bfffffd)) (.n (.l 0x60000300000000182000c0c000060000000030400180000002020082020022000bffffb5) (.l 0xc000060000000030000180000002020080820022000bfffffd)))))))))
+private def tr13 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x9e1c2234820002048a181a2482000204ac26363ca80e1e2c8e181e2c8600060c4100404040404043fffffe)) (.n (.l k1) (.l 0x7040218000000000000000e0804300000000180000c0202008002000203fffdd5)))) (.n (.n (.n (.l k28) (.l k46)) (.n (.l k28) (.l k47))) (.n (.n (.l k28) (.l 0x14000060a0000303000018180000c1100044004400443fffffd)) (.n (.l k28) (.l 0x14000060a0000303000018180000c1200048012001203fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k94)) (.n (.l k1) (.l k95)))) (.n (.n (.n (.l k29) (.l k48)) (.n (.l k29) (.l k49))) (.n (.n (.l k29) (.l 0x3000018180000c2100084000000843ffffcd)) (.n (.l k29) (.l 0x3000018180000c2200088000002203ffffcd)))))) (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x141000600000000300001800000001c100060a0800305000018180000c4100404040404043fffffd)) (.n (.l k1) (.l 0x141004600000000300001800000002c200860a0802307040118180000e0202008202020203fffffd)))) (.n (.n (.n (.l k103) (.l 0xc0000606000030000000000000010010400440040003fffff1)) (.n (.l 0x6080050000000000000000c0000600000000304002800000010040400040004003fffea1) (.l 0xc00006060000305000018280000d002040084008400bfffffd))) (.n (.n (.l k103) (.l k100)) (.n (.l 0x60000300000000182000c0c000060a0800303040018185000d0040404040404043ffffa1) (.l 0xc00006060000303000018180000d0200408040810203fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k94)) (.n (.l k1) (.l k95)))) (.n (.n (.n (.l k104) (.l 0xc0000606000030000000000000020010800600100003fffff1)) (.n (.l 0x820002048e080a1482000204960c12048600060c92080e1c86100e04921816060200820202020203fffea2) (.l 0xc00006060000305000018280000e0020800a00220023fffffd))) (.n (.n (.l k104) (.l 0xc00006060000303000018180000e0100804201008043fffffd)) (.n (.l 0x60000300000000182000c0c000060a0000303040018282000e0200820202020203ffffb1) (.l k101))))))) (.n (.n (.n (.n (.n (.n (.l k30) (.l 0x30000180000000000000000000000000000000000000010040401000043fffdd5)) (.n (.l k30) (.l 0x30000180000000000000000000000000000000000000020080801000043fffdd5))) (.n (.n (.l k30) (.l 0x1c180060000000030000180000000201800600000000500001800000004100404041004043fffffd)) (.n (.l k30) (.l 0x30000180000000000000000000000000000000000000200808001000043fffdd5)))) (.n (.n (.n (.l 0x1000040001000043fffe95) (.l 0x1010040401000043ffffd5)) (.n (.l 0x180000c000000000000000000000000000001000040401000043fffed5) (.l 0x1020040801000043ffffd5))) (.n (.n (.l 0x6000030000000000000001c0000600000000500001800000001040040005000443ffff95) (.l 0x140000600000000300001800000001100044005000443fffffd)) (.n (.l 0x1000040001000043fffe95) (.l 0x140000600000000300001800000001200048011001043fffffd))))) (.n (.n (.n (.n (.l k30) (.l 0x10000401000043fffd55)) (.n (.l k30) (.l 0x20000801000043fffd55))) (.n (.n (.l k30) (.l 0x100004001000043fffd55)) (.n (.l k30) (.l 0x200008001000043fffd55)))) (.n (.n (.n (.l 0x2000080001000043fffe95) (.l 0x2010080401000043ffffd5)) (.n (.l 0x180000c000000000000000000000000000002000080801000043fffed5) (.l 0x2020080801000043ffffd5))) (.n (.n (.l 0x600003000000000000000000000000000000500001800000002100080001000843ffff95) (.l 0x300001800000002100084001000843ffffdd)) (.n (.l 0x2000080001000043fffe95) (.l 0x300001800000002200088001002043ffffdd)))))) (.n (.n (.n (.n (.n (.l k30) (.l 0x141000600000000300001800000001c1000600000000000000000000004410400441000043fffff5)) (.n (.l k30) (.l 0))) (.n (.n (.l k30) (.l 0x141000600000000300001800000001c1000600000000500001800000004100404041004043fffffd)) (.n (.l k30) (.l 0x141004600000000300001800000002c2008600000000704011800000020202008201020043fffffd)))) (.n (.n (.n (.l 0xc0000600000000000000000000010000400041000043fffeb5) (.l 0xc0000600000000000000000000010010400441000043fffff5)) (.n (.l 0xe0800300000000180000c0c0000600000000704001800000010040404041004043fffffd) (.l 0xc0000600000000500001800000010020400841004043fffffd))) (.n (.n (.l 0xc0000600000000000000000000010000400041000043fffeb5) (.l 0xc0000600000000300001800000010100404041004043fffffd)) (.n (.l 0x60000300000000182000c0c0000600000000304001800000010040404041004043ffffb5) (.l 0xc0000600000000300001800000010200408041010043fffffd))))) (.n (.n (.n (.n (.l k30) (.l 0x10000401000043fffd55)) (.n (.l k30) (.l 0x20000801000043fffd55))) (.n (.n (.l k30) (.l 0x100004001000043fffd55)) (.n (.l k30) (.l 0x200008001000043fffd55)))) (.n (.n (.n (.l 0xc0000600000000000000000000020000800201000043fffeb5) (.l 0xc0000600000000000000000000020010800601000043fffff5)) (.n (.l 0xe0802300000000180000c0c0000600000000704011800000020200808201020043fffffd) (.l 0xc0000600000000500001800000020020800a01020043fffffd))) (.n (.n (.l 0xc0000600000000000000000000020000800201000043fffeb5) (.l 0xc0000600000000300001800000020100804201008043fffffd)) (.n (.l 0x60000300000000182000c0c0000600000000304001800000020200820201020043ffffb5) (.l 0xc0000600000000300001800000020200808201020043fffffd)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l k28) (.l k46)) (.n (.l k28) (.l k47))) (.n (.n (.l k28) (.l 0x14000060a0000303000018180000c1100044004040407fffffd)) (.n (.l k28) (.l 0x14000060a0000303000018180000c1200048010101013fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l k29) (.l k48)) (.n (.l k29) (.l k49))) (.n (.n (.l k29) (.l 0x3000018180000c210008400000080bffffcd)) (.n (.l k29) (.l 0x3000018180000c2200088000002023ffffcd)))))) (.n (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l 0x141000600000000300001800000001c100060e0800305000018280000c4100404040404043fffffd)) (.n (.l k1) (.l 0x141004600000000300001800000002c20086161004307040118382008e0202008202020203fffffd)))) (.n (.n (.n (.l 0xc0000606000030000000000000010000400040400003fffeb1) (.l 0xc0000606000030000000000000010010400440400003fffff1)) (.n (.l 0x6080050000000018200140c0000606000030304002818200150040404040404043fffeb1) (.l 0xc00006060000305000018280000d0020400840404043fffffd))) (.n (.n (.l 0xc0000606000030000000000000010000400040400003fffeb1) (.l k100)) (.n (.l 0x60000300000000182000c0c00006060000303040018182000d0040404040404043ffffb1) (.l 0xc00006060000303000018180000d0200408040410103fffffd))))) (.n (.n (.n (.n (.l k1) (.l k26)) (.n (.l k1) (.l k27))) (.n (.n (.l k1) (.l k44)) (.n (.l k1) (.l k45)))) (.n (.n (.n (.l 0xc0000606000030000000000000020000800202000003fffeb1) (.l 0xc0000606000030000000000000020010800602000003fffff1)) (.n (.l 0x60800300000000182000c0c00006060000303040018182000e0200820202020203fffeb1) (.l 0xc00006060000305000018280000e0020800a02020203fffffd))) (.n (.n (.l 0xc0000606000030000000000000020000800202000003fffeb1) (.l 0xc00006060000303000018180000e0100804202008083fffffd)) (.n (.l 0x60000300000000182000c0c00006060000303040018182000e0200820202020203ffffb1) (.l k101))))))) (.n (.n (.n (.n (.n (.n (.l k32) (.l 0x30000180000000000000000000000000000000000000010100402000083fffdd5)) (.n (.l k32) (.l 0x30000180000000000000000000000000000000000000020200802000083fffdd5))) (.n (.n (.l k32) (.l 0x1c180460000000030000180000000201804600000000500001800000004101004102010083fffffd)) (.n (.l k32) (.l 0x30000180000000000000000000000000000000000000202008002000083fffdd5)))) (.n (.n (.n (.l 0x1000040002000083fffe95) (.l 0x1010040402000083ffffd5)) (.n (.l 0x180000c000000000000000000000000000001000041002000083fffed5) (.l 0x1020040802000083ffffd5))) (.n (.n (.l 0x60000300000000184000c0c2000600000000108001800000001080048012001083ffff95) (.l 0x140000600000000300001800000001100044006000483fffffd)) (.n (.l 0x1000040002000083fffe95) (.l 0x140000600000000300001800000001200048012001083fffffd))))) (.n (.n (.n (.n (.l k32) (.l 0x10000402000083fffd55)) (.n (.l k32) (.l 0x20000802000083fffd55))) (.n (.n (.l k32) (.l 0x100004002000083fffd55)) (.n (.l k32) (.l 0x200008002000083fffd55)))) (.n (.n (.n (.l 0x2000080002000083fffe95) (.l 0x2010080402000083ffffd5)) (.n (.l 0x180000c000000000000000000000000000002000082002000083fffed5) (.l 0x2020080802000083ffffd5))) (.n (.n (.l 0x60000300000000184000c0000000000000001080018000000022000a0002002083ffff95) (.l 0x300001800000002100084002000883ffffdd)) (.n (.l 0x2000080002000083fffe95) (.l 0x300001800000002200088002002083ffffdd)))))) (.n (.n (.n (.n (.n (.l k32) (.l 0x14100060000000030000180000000242000600000000000000000000009010800492000083fffff5)) (.n (.l k32) (.l 0))) (.n (.n (.l k32) (.l 0x141000600000000300001800000001c1000600000000500001800000004100404042004083fffffd)) (.n (.l k32) (.l 0x141004600000000300001800000002c2008600000000704011800000020202008202020083fffffd)))) (.n (.n (.n (.l 0xc0000600000000000000000000010000400042000083fffeb5) (.l 0xc0000600000000000000000000010010400442000083fffff5)) (.n (.l 0xe0804300000000180000c0c0000600000000704021800000010040410042004083fffffd) (.l 0xc0000600000000500001800000010020400842004083fffffd))) (.n (.n (.l 0xc0000600000000000000000000010000400042000083fffeb5) (.l 0xc0000600000000300001800000010100404042004083fffffd)) (.n (.l 0x60000300000000182000c0c0000600000000304001800000010040404042004083ffffb5) (.l 0xc0000600000000300001800000010200408042010083fffffd))))) (.n (.n (.n (.n (.l k32) (.l 0x10000402000083fffd55)) (.n (.l k32) (.l 0x20000802000083fffd55))) (.n (.n (.l k32) (.l 0x100004002000083fffd55)) (.n (.l k32) (.l 0x200008002000083fffd55)))) (.n (.n (.n (.l 0xc0000600000000000000000000020000800202000083fffeb5) (.l 0xc0000600000000000000000000020010800602000083fffff5)) (.n (.l 0xe0804300000000180000c0c0000600000000704021800000020200820202020083fffffd) (.l 0xc0000600000000500001800000020020800a02020083fffffd))) (.n (.n (.l 0xc0000600000000000000000000020000800202000083fffeb5) (.l 0xc0000600000000300001800000020100804202008083fffffd)) (.n (.l 0x60000300000000182000c0c0000600000000304001800000020200820202020083ffffb5) (.l 0xc0000600000000300001800000020200808202020083fffffd)))))))))
+private def tr14 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k76) (.l k77)) (.n (.l k105) (.l k78))) (.n (.n (.l k87) (.l k79)) (.n (.l k87) (.l k80)))) (.n (.n (.n (.l k76) (.l k77)) (.n (.l 0x60000300000000000000000000000a0000300000000000000010100002001080033f3f39) (.l k78))) (.n (.n (.l 0x1000040200008003bfbea9) (.l k79)) (.n (.l 0x60000300000000000000000000000a0000300000000284000c1080040200808083bfbfb9) (.l k80))))) (.n (.n (.n (.n (.l k76) (.l k77)) (.n (.l k105) (.l k78))) (.n (.n (.l k87) (.l k79)) (.n (.l k87) (.l k80)))) (.n (.n (.n (.l k76) (.l k77)) (.n (.l 0x60000300000000000000000000000a0000300000000286000c20200002002080233f3f39) (.l k78))) (.n (.n (.l 0x2000080200008003bfbea9) (.l k79)) (.n (.l 0x60000300000000000000000000000a0000300000000284000c2200080202008203bfbfb9) (.l k80)))))) (.n (.n (.n (.n (.n (.l k76) (.l k77)) (.n (.l k31) (.l k78))) (.n (.n (.l k31) (.l k79)) (.n (.l k31) (.l k80)))) (.n (.n (.n (.l k76) (.l k77)) (.n (.l 0x820002048600060c820002047e401e1c820002048a000a14820002047a803a350100404201008043ff3f3a) (.l k78))) (.n (.n (.l 0x10000400200008003fffea9) (.l k79)) (.n (.l 0x60000300000000182000c00000000a0000300000000085100d0040404200408043ffffb9) (.l k80))))) (.n (.n (.n (.n (.l k76) (.l k77)) (.n (.l k31) (.l k78))) (.n (.n (.l k31) (.l k79)) (.n (.l k31) (.l k80)))) (.n (.n (.n (.l k76) (.l k77)) (.n (.l 0x60000300000000000000000000000a0000300000000284000e02000002020082033f3f39) (.l k78))) (.n (.n (.l 0x20000800200008003bfbea9) (.l k79)) (.n (.l 0x60000300000000000000000000000a0000300000000284000e0200800202008203bfbfb9) (.l k80))))))) (.n (.n (.n (.n (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22))) (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22)))) (.n (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22))) (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22))))) (.n (.n (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22))) (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22)))) (.n (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22))) (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22)))))) (.n (.n (.n (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22))) (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22)))) (.n (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22))) (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22))))) (.n (.n (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22))) (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22)))) (.n (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22))) (.n (.n (.l k22) (.l k22)) (.n (.l k22) (.l k22)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k105) (.l 0xc00006000000000000000000000000000000a0000300000000184000c10100002001080933f3f39)) (.n (.l k105) (.l 0xc00006000000000000000000000000000000a0000300000000184000c20200002002082233f3f39))) (.n (.n (.l k87) (.l 0x8600060c820002047e401e1c82000204820002048a000a14820002047a803a350100404201008043ff3f3a)) (.n (.l k87) (.l 0xc00006000000000000000000000000000000a0000300000000284000e02000002020082033f3f39)))) (.n (.n (.n (.l k81) (.l k81)) (.n (.l k81) (.l k81))) (.n (.n (.l k81) (.l k81)) (.n (.l k81) (.l k81))))) (.n (.n (.n (.n (.l k82) (.l k82)) (.n (.l k82) (.l k82))) (.n (.n (.l k82) (.l k82)) (.n (.l k82) (.l k82)))) (.n (.n (.n (.l k83) (.l k83)) (.n (.l k83) (.l k83))) (.n (.n (.l k83) (.l k83)) (.n (.l k83) (.l k83)))))) (.n (.n (.n (.n (.n (.l k31) (.l 0x10000600008003fffd69)) (.n (.l k31) (.l 0x20000a00008003fffd69))) (.n (.n (.l k31) (.l 0x1410006000000003000018000000000000000e080030000000038400144100404200408043fffff9)) (.n (.l k31) (.l 0x1410046000000003000018000000000000000e080230000000038820960202008202008203fffff9)))) (.n (.n (.n (.l k84) (.l k84)) (.n (.l k84) (.l k84))) (.n (.n (.l k84) (.l k84)) (.n (.l k84) (.l k84))))) (.n (.n (.n (.n (.l k31) (.l 0x30000180000000000000000000000000000000000000010800600008003fffde9)) (.n (.l k31) (.l 0x30000180000000000000000000000000000000000000022000a00008003fffde9))) (.n (.n (.l k31) (.l 0x100004200008003fffd69)) (.n (.l k31) (.l 0x200008200008003fffd69)))) (.n (.n (.n (.l k85) (.l k85)) (.n (.l k85) (.l k85))) (.n (.n (.l k85) (.l k85)) (.n (.l k85) (.l k85))))))) (.n (.n (.n (.n (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23))) (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23)))) (.n (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23))) (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23))))) (.n (.n (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23))) (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23)))) (.n (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23))) (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23)))))) (.n (.n (.n (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23))) (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23)))) (.n (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23))) (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23))))) (.n (.n (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23))) (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23)))) (.n (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23))) (.n (.n (.l k23) (.l k23)) (.n (.l k23) (.l k23)))))))))
+private def tr15 : CTree := (.n (.n (.n (.n (.n (.n (.n (.n (.l k31) (.l 0xc000060000000000000000000000000000000000000000000000000001010000600008003ffff69)) (.n (.l k31) (.l 0xc000060000000000000000000000000000000000000000000000000002020000a00008003ffff69))) (.n (.n (.l k31) (.l 0xc00006000000007040018000000000000000e0800300000000180000d0100404200408043fffffd)) (.n (.l k31) (.l 0xc00006000000007040218000000000000000e0804300000000180000e0202008202008203fffffd)))) (.n (.n (.n (.l 0x1000040200008003fffea9) (.l 0x1010040600008003ffffe9)) (.n (.l 0x600003000000000000000000000000000000000000000000001010040200008003ffffa9) (.l 0x1020040a00008003ffffe9))) (.n (.n (.l 0x1000040200008003fffea9) (.l 0xa0000300000000180000c1100044200408043fffffd)) (.n (.l 0) (.l 0xa0000300000000180000c1200048202008203fffffd))))) (.n (.n (.n (.n (.l k31) (.l 0x10000600008003fffd69)) (.n (.l k31) (.l 0x20000a00008003fffd69))) (.n (.n (.l k31) (.l 0x180000c0100004200008043fffd6d)) (.n (.l k31) (.l 0x180000c0200008200008203fffd6d)))) (.n (.n (.n (.l 0x2000080200008003fffea9) (.l 0x2010080600008003ffffe9)) (.n (.l 0x600003000000000000000000000000000000000000000000002020080200008003ffffa9) (.l 0x2020080a00008003ffffe9))) (.n (.n (.l 0x2000080200008003fffea9) (.l 0x180000c2100084200008043ffffed)) (.n (.l 0x60000300000000182000c0000000000000000000000282000c22000a2200008203ffffa9) (.l 0x180000c2200088200008203ffffed)))))) (.n (.n (.n (.n (.n (.l k31) (.l 0x10000600008003fffd69)) (.n (.l k31) (.l 0x20000a00008003fffd69))) (.n (.n (.l k31) (.l 0x1410006000000003000018000000000000000a0800300000000180000c4100404200408043fffffd)) (.n (.l k31) (.l 0x1410046000000003000018000000000000000a0802300000000180000e0202008202008203fffffd)))) (.n (.n (.n (.l 0x10000400200008003fffea9) (.l 0x6000030000000000000010010400600048003fffff9)) (.n (.l 0x600003000000000000000000000000000000000000000000010100400200008003ffffa9) (.l 0x60000300000000280000d0020400a0008800bfffffd))) (.n (.n (.l 0x10000400200008003fffea9) (.l 0x60000300000000180000d0100404200408043fffffd)) (.n (.l 0x60000300000000182000c00000000a0800300000000185000d0040404200408043ffffa9) (.l 0x60000300000000180000d0200408200808203fffffd))))) (.n (.n (.n (.n (.l k31) (.l 0x3000018000000000000000a000030000000000000000010800600108003fffdf9)) (.n (.l k31) (.l 0x3000018000000000000000a0000300000000380000c0022000a00208023fffdfd))) (.n (.n (.l k31) (.l 0x180000c0100004200008043fffd6d)) (.n (.l k31) (.l 0x180000c0200008200008203fffd6d)))) (.n (.n (.n (.l 0x20000800200008003fffea9) (.l 0x6000030000000000000020010800600108003fffff9)) (.n (.l 0x60000300000000203000c00000000a0000300000000283000e0200820202008203ffffb9) (.l 0x60000300000000280000e0020800a00208023fffffd))) (.n (.n (.l 0x20000800200008003fffea9) (.l 0x60000300000000180000e0100804201008043fffffd)) (.n (.l 0x60000300000000182000c00000000a0000300000000282000e0200820202008203ffffb9) (.l 0x60000300000000180000e0200808202008203fffffd))))))) (.n (.n (.n (.n (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24))) (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24)))) (.n (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24))) (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24))))) (.n (.n (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24))) (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24)))) (.n (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24))) (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24)))))) (.n (.n (.n (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24))) (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24)))) (.n (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24))) (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24))))) (.n (.n (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24))) (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24)))) (.n (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24))) (.n (.n (.l k24) (.l k24)) (.n (.l k24) (.l k24)))))))) (.n (.n (.n (.n (.n (.n (.n (.l k31) (.l 0xc00006000000007040118000000000000000e0802300000000180000c1010100600808083fffffd)) (.n (.l k31) (.l 0xc00006000000007040218000000000000000e0804300000000180000c2020200a02008203fffffd))) (.n (.n (.l k31) (.l 0xc000060000000000000000000000000000000000000000000000000010100004200008003ffff69)) (.n (.l k31) (.l 0xc0000600000000a06021800000000000000160c04300000000280000e0202008202008203fffffd)))) (.n (.n (.n (.l 0x6000030000000000000001000040200808003fffeb9) (.l 0x60000300000000180000c1010040600808083fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c1010041200808083ffffb9) (.l 0x60000300000000180000c1020040a00808203fffffd))) (.n (.n (.l 0x6000030000000000000001000040200808003fffeb9) (.l 0x60000300000000180000c1100044200808007fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c1080049200808093ffffb9) (.l 0x60000300000000180000c1200048200808013fffffd))))) (.n (.n (.n (.n (.l k31) (.l 0x180000c0010000600008083fffd6d)) (.n (.l k31) (.l 0x180000c0020000a00008203fffd6d))) (.n (.n (.l k31) (.l 0x100004200008003fffd69)) (.n (.l k31) (.l 0x200008200008003fffd69)))) (.n (.n (.n (.l 0x6000030000000000000002000080202008003fffeb9) (.l 0x60000300000000180000c2010080602008083fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c2020082202008203ffffb9) (.l 0x60000300000000180000c2020080a02008203fffffd))) (.n (.n (.l 0xa0000300000000286000c0000000060000300000000086000c22000a0202008023ffffb9) (.l 0x60000300000000180000c210008420200800bfffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000c22000a2202008223ffffb9) (.l 0x60000300000000180000c2200088202008023fffffd)))))) (.n (.n (.n (.n (.n (.l k31) (.l 0x1c2000600000000500001800000000000000162000300000000180000c9010800600908083fffffd)) (.n (.l k31) (.l 0x180000c0020000a00008203fffd6d))) (.n (.n (.l k31) (.l 0x1410006000000003000018000000000000000e0800300000000280000c4100404200408043fffffd)) (.n (.l k31) (.l 0x141004600000000300001800000000000000161004300000000382008e0202008202008203fffffd)))) (.n (.n (.n (.l 0x6000030000000000000010000400200408003fffeb9) (.l 0x60000300000000180000d0010400600408083fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000d0100404200408043ffffb9) (.l 0x60000300000000180000d0020400a00408203fffffd))) (.n (.n (.l 0x6000030000000000000010000400200408003fffeb9) (.l 0x60000300000000180000d0100404200408043fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000d0040404200408043ffffb9) (.l 0x60000300000000180000d0200408200408103fffffd))))) (.n (.n (.n (.n (.l k31) (.l 0x300001800000000000000000000000000000180000c0010800600008083fffded)) (.n (.l k31) (.l 0x300001800000000000000000000000000000180000c0022000a00008203fffded))) (.n (.n (.l k31) (.l 0x100004200008003fffd69)) (.n (.l k31) (.l 0x200008200008003fffd69)))) (.n (.n (.n (.l 0x6000030000000000000020000800202008003fffeb9) (.l 0x60000300000000180000e0010800602008083fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000e0200820202008203ffffb9) (.l 0x60000300000000180000e0020800a02008203fffffd))) (.n (.n (.l 0x6000030000000000000020000800202008003fffeb9) (.l 0x60000300000000180000e0100804202008083fffffd)) (.n (.l 0x60000300000000182000c0000000060000300000000182000e0200820202008203ffffb9) (.l 0x60000300000000180000e0200808202008203fffffd))))))) (.n (.n (.n (.n (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25))) (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25)))) (.n (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25))) (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25))))) (.n (.n (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25))) (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25)))) (.n (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25))) (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25)))))) (.n (.n (.n (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25))) (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25)))) (.n (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25))) (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25))))) (.n (.n (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25))) (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25)))) (.n (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25))) (.n (.n (.l k25) (.l k25)) (.n (.l k25) (.l k25)))))))))
+
+
+
+set_option maxHeartbeats 1000000 in
+lemma ok_tr0 : checkTree 0 8 tr0 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr1 : checkTree 256 8 tr1 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr2 : checkTree 512 8 tr2 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr3 : checkTree 768 8 tr3 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr4 : checkTree 1024 8 tr4 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr5 : checkTree 1280 8 tr5 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr6 : checkTree 1536 8 tr6 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr7 : checkTree 1792 8 tr7 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr8 : checkTree 2048 8 tr8 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr9 : checkTree 2304 8 tr9 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr10 : checkTree 2560 8 tr10 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr11 : checkTree 2816 8 tr11 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr12 : checkTree 3072 8 tr12 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr13 : checkTree 3328 8 tr13 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr14 : checkTree 3584 8 tr14 = true := rfl
+set_option maxHeartbeats 1000000 in
+lemma ok_tr15 : checkTree 3840 8 tr15 = true := rfl
+
+
+lemma exp_le_targetBound (n : ℕ) (hn : 0 < n) :
+    2 ^ (n + 2) - 3 ≤ targetBound n := by
+  unfold targetBound
+  by_cases hlt : n < 5
+  · simp only [hlt, ↓reduceIte]; interval_cases n <;> decide
+  · simp only [hlt, ↓reduceIte]; exact le_rfl
+
+lemma quad1447_le_targetBound (n : ℕ) :
+    2 * (n + 2) ^ 2 - 1 ≤ targetBound n := by
+  unfold targetBound
+  by_cases hlt : n < 5
+  · simp only [hlt, ↓reduceIte]; exact le_rfl
+  · simp only [hlt, ↓reduceIte]
+    obtain ⟨j, rfl⟩ : ∃ j, n = j + 5 := ⟨n - 5, by omega⟩
+    have hdom : ∀ j : ℕ, 2 * (j + 7) * (j + 7) + 2 ≤ 2 ^ (j + 7) := by
+      intro j; induction j with
+      | zero => decide
+      | succ j ih =>
+        have hlin : ∀ m : ℕ, 4 * m + 30 ≤ 2 ^ (m + 7) := by
+          intro m; induction m with
+          | zero => decide
+          | succ m ihm => rw [show m + 1 + 7 = (m + 7) + 1 by omega, Nat.pow_succ]; omega
+        have hl := hlin j
+        have hexp : 2 * (j + 1 + 7) * (j + 1 + 7) + 2 =
+            (2 * (j + 7) * (j + 7) + 2) + (4 * j + 30) := by ring
+        rw [hexp, show j + 1 + 7 = (j + 7) + 1 by omega, Nat.pow_succ]; omega
+    have hd := hdom j
+    have hsq : 2 * (j + 5 + 2) ^ 2 = 2 * (j + 7) * (j + 7) := by ring
+    rw [hsq, show j + 5 + 2 = j + 7 by omega]
+    omega
+
+lemma skipped_rule_sound {r n input k : ℕ}
+    (hskip : isSkippedRule r = true)
+    (hn : 0 < n) (hfits : fits n input)
+    (hrun : Runs r ⟨false, [], input⟩ k none) :
+    k ≤ targetBound n := by
+  have hinp : input < 2 ^ n := hfits.2
+  have hr_or :
+      r = 378 ∨ r = 1351 ∨ r = 1447 ∨
+      r = 425 ∨ r = 441 ∨ r = 2205 ∨ r = 2207 ∨ r = 3427 ∨ r = 3854 ∨
+      r = 2574 ∨ r = 2830 ∨ r = 1507 ∨ r = 3555 ∨ r = 2183 ∨ r = 2246 ∨ r = 2242 ∨ r = 2439 := by
+    unfold isSkippedRule at hskip
+    simp only [Bool.or_eq_true, V11SoundTest.beq_eq_decide, decide_eq_true_eq] at hskip
+    tauto
+  have hr8_all := ok_r8_all
+  simp only [Bool.and_eq_true] at hr8_all
+  rcases hr8_all with ⟨⟨⟨⟨⟨h425, h441⟩, h2205⟩, h2207⟩, h3427⟩, h3854⟩
+  rcases hr_or with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact le_trans ((allOnesWorst_378 n).2 input hfits k hrun) (exp_le_targetBound n hn)
+  · exact le_trans ((allOnesWorst_1351 n).2 input hfits k hrun) (exp_le_targetBound n hn)
+  · exact le_trans ((allOnesWorst_1447 n).2 input hfits k hrun) (quad1447_le_targetBound n)
+  · exact checkR8Lin_sound h425 hn hinp hrun
+  · exact checkR8Lin_sound h441 hn hinp hrun
+  · exact checkR8Lin_sound h2205 hn hinp hrun
+  · exact checkR8Lin_sound h2207 hn hinp hrun
+  · exact checkR8Lin_sound h3427 hn hinp hrun
+  · exact checkR8Lin_sound h3854 hn hinp hrun
+  · exact bound_2574_2830 (Or.inl rfl) hn hinp hrun
+  · exact bound_2574_2830 (Or.inr rfl) hn hinp hrun
+  · exact bound_1507 hn hinp hrun
+  · exact bound_3555 hn hinp hrun
+  · exact bound_2183 hn hinp hrun
+  · exact bound_2246 hn hinp hrun
+  · exact bound_2242 hn hinp hrun
+  · exact bound_2439 hn hinp hrun
+
+lemma checkCert_sound {r cert n input k : ℕ}
+    (hchk : checkCert r cert = true)
+    (hn : 0 < n) (hfits : fits n input)
+    (hrun : Runs r ⟨false, [], input⟩ k none) :
+    k ≤ targetBound n := by
+  unfold checkCert at hchk
+  dsimp only [] at hchk
+  have hm_lt : Nat.land cert 3 < 4 := by rw [land_eq_mod_4]; omega
+  set mode := Nat.land cert 3
+  interval_cases mode
+  · exact skipped_rule_sound hchk hn hfits hrun
+  · exact checkPoly_sound hchk hn hfits.2 hrun
+  · exact checkExp_sound hchk hn hfits.2 hrun
+  · cases hchk
+
+lemma rule_cert_exists {r : ℕ} (hr : r < 4096) : ∃ cert, checkCert r cert = true := by
+  have hblk : r / 256 < 16 := by omega
+  have hlo : (r / 256) * 256 ≤ r := Nat.div_mul_le_self r 256
+  have hhi : r < (r / 256) * 256 + 2 ^ 8 := by norm_num; omega
+  set blk := r / 256
+  interval_cases blk
+  · exact checkTreeWith_sound 8 0 tr0 ok_tr0 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 256 tr1 ok_tr1 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 512 tr2 ok_tr2 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 768 tr3 ok_tr3 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 1024 tr4 ok_tr4 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 1280 tr5 ok_tr5 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 1536 tr6 ok_tr6 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 1792 tr7 ok_tr7 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 2048 tr8 ok_tr8 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 2304 tr9 ok_tr9 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 2560 tr10 ok_tr10 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 2816 tr11 ok_tr11 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 3072 tr12 ok_tr12 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 3328 tr13 ok_tr13 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 3584 tr14 ok_tr14 r (by omega) (by omega)
+  · exact checkTreeWith_sound 8 3840 tr15 ok_tr15 r (by omega) (by omega)
+
+lemma fits_all_ones (n : ℕ) (hn : 0 < n) : fits n (2 ^ n - 1) := by
+  have hp : 1 ≤ 2 ^ n := Nat.one_le_pow n 2 (by decide)
+  refine ⟨?_, by omega⟩
+  by_cases hn1 : n = 1
+  · exact Or.inl hn1
+  · right
+    have hp1 : 1 ≤ 2 ^ (n - 1) := Nat.one_le_pow _ 2 (by decide)
+    have hpow : 2 ^ n = 2 * 2 ^ (n - 1) := by
+      conv_lhs => rw [show n = (n - 1) + 1 by omega, Nat.pow_succ]
+      ring
+    omega
 
 theorem main_proof : ∀ n : ℕ, 0 < n →
     allOnesWorst 378 n (2 ^ (n + 2) - 3) ∧
@@ -6147,16 +4299,18 @@ theorem main_proof : ∀ n : ℕ, 0 < n →
     allOnesWorst 1447 n (2 * (n + 2) ^ 2 - 1) ∧
     IsGreatest (haltingTimes n) (if n < 5 then 2 * (n + 2) ^ 2 - 1 else 2 ^ (n + 2) - 3) := by
   intro n hn
-  refine ⟨allOnesWorst_378 hn, allOnesWorst_1351 hn, allOnesWorst_1447 hn, ?_, ?_⟩
+  refine ⟨allOnesWorst_378 n, allOnesWorst_1351 n, allOnesWorst_1447 n, ?_, ?_⟩
   · by_cases hlt : n < 5
-    · rw [if_pos hlt]
-      exact ⟨1447, by norm_num, 2 ^ n - 1, fits_allOnes hn, (allOnesWorst_1447 hn).1⟩
-    · rw [if_neg hlt]
-      exact ⟨378, by norm_num, 2 ^ n - 1, fits_allOnes hn, (allOnesWorst_378 hn).1⟩
-  · rintro k ⟨rule, hr, input, hf, hrun⟩
-    exact bound_all_rules hr hn hf hrun
+    · simp only [hlt, ↓reduceIte]
+      exact ⟨1447, by decide, 2 ^ n - 1, fits_all_ones n hn, (allOnesWorst_1447 n).1⟩
+    · simp only [hlt, ↓reduceIte]
+      exact ⟨378, by decide, 2 ^ n - 1, fits_all_ones n hn, (allOnesWorst_378 n).1⟩
+  · intro k hk
+    rcases hk with ⟨r, hr, input, hfits, hrun⟩
+    obtain ⟨cert, hcert⟩ := rule_cert_exists hr
+    exact checkCert_sound hcert hn hfits hrun
 
-end A393317Proof
+end V11Trees
 
 theorem OMA.solution : type_of% @OMA.S_oeis_a393317.main :=
-  A393317Proof.main_proof
+  V11Trees.main_proof
