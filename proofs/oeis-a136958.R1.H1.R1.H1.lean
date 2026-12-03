@@ -1,70 +1,93 @@
 import OMAReductions.R_oeis_a136958_R1_H1_R1
+import Mathlib
 
--- Step oeis-a136958.R1.H1.R1.H1: hypothesis H1 of reduction oeis-a136958.R1.H1.R1
--- Credit: @journeyseeker29-dotcom
--- H1 := ∀ k : ℕ, OMA.S_oeis_a136958.IsTerm k → k % 100 = 88 → k % 10000 = 88
---
--- Proof. Write k ≡ 100 c + 88 (mod 10^4) with c = ⌊k/100⌋ mod 100. The hundreds and thousands
--- digits of k are the digits of c, so they lie in {0,4,7,8}. The last four digits of k^2 are those
--- of (100 c + 88)^2, so they lie in {0,4,7,8} too. Among the 100 values of c only c = 0 passes
--- both tests (checked by `decide`), hence k ≡ 88 (mod 10^4).
+private lemma mod_ten_mem_digits (n : ℕ) (hn : 0 < n) : n % 10 ∈ Nat.digits 10 n := by
+  rw [Nat.digits_def' (by norm_num : 1 < 10) hn]
+  exact List.mem_cons_self
 
-namespace OMA.JsA136958
+private lemma div_pow_mod_mem_digits (n j : ℕ) (h : 10 ^ j ≤ n) :
+    (n / 10 ^ j) % 10 ∈ Nat.digits 10 n := by
+  induction j generalizing n with
+  | zero =>
+    simp only [pow_zero, Nat.div_one]
+    exact mod_ten_mem_digits n (by omega)
+  | succ m ih =>
+    have hn : 0 < n := lt_of_lt_of_le (by positivity) h
+    rw [Nat.digits_def' (by norm_num : 1 < 10) hn]
+    refine List.mem_cons_of_mem _ ?_
+    have hdiv : 10 ^ m ≤ n / 10 := by
+      rw [pow_succ'] at h
+      omega
+    have heq : n / 10 / 10 ^ m = n / 10 ^ (m + 1) := by
+      rw [Nat.div_div_eq_div_mul, pow_succ']
+    rw [← heq]
+    exact ih (n / 10) hdiv
 
-open OMA.S_oeis_a136958
-
-/-- Every decimal position of a number whose digits lie in {0,4,7,8} holds 0, 4, 7 or 8
-(positions past the last digit hold 0). -/
-theorem digit_ok {n : ℕ} (h : UsesDigits0478 n) (i : ℕ) :
-    n / 10 ^ i % 10 = 0 ∨ n / 10 ^ i % 10 = 4 ∨ n / 10 ^ i % 10 = 7 ∨ n / 10 ^ i % 10 = 8 := by
-  rw [← Nat.getD_digits n i (by norm_num : 2 ≤ 10)]
-  rcases lt_or_ge i (Nat.digits 10 n).length with hi | hi
-  · rw [List.getD_eq_getElem _ _ hi]
-    exact h _ (List.getElem_mem hi)
-  · rw [List.getD_eq_default _ _ hi]
-    exact Or.inl rfl
-
-/-- The digit test used below: `d` is one of 0, 4, 7, 8. -/
-def Ok (d : ℕ) : Prop := d = 0 ∨ d = 4 ∨ d = 7 ∨ d = 8
-
-/-- The finite residue check: only `c = 0` survives. -/
-theorem finite_check (c : ℕ) (hc : c < 100) (h1 : Ok (c % 10)) (h2 : Ok (c / 10 % 10))
-    (a0 : Ok ((100 * c + 88) ^ 2 % 10000 % 10))
-    (a1 : Ok ((100 * c + 88) ^ 2 % 10000 / 10 % 10))
-    (a2 : Ok ((100 * c + 88) ^ 2 % 10000 / 100 % 10))
-    (a3 : Ok ((100 * c + 88) ^ 2 % 10000 / 1000 % 10)) : c = 0 := by
-  unfold Ok at *
-  revert h1 h2 a0 a1 a2 a3
-  interval_cases c <;> norm_num
-
-end OMA.JsA136958
-
-open OMA.JsA136958 in
 theorem OMA.solution : OMA.R_oeis_a136958_R1_H1_R1.H1 := by
   intro k hk h88
-  obtain ⟨hk1, hk2⟩ := hk
-  have hr : k % 10000 = 100 * (k / 100 % 100) + 88 := by omega
-  have hsq : (100 * (k / 100 % 100) + 88) ^ 2 % 10000 = k ^ 2 % 10000 := by
-    rw [Nat.pow_mod k, hr]
-  -- digits of k at positions 2 and 3 are the digits of c = k / 100 % 100
-  have h2 : Ok (k / 100 % 100 % 10) := by
-    have e : k / 100 % 100 % 10 = k / 10 ^ 2 % 10 := by norm_num <;> omega
-    rw [e]; exact digit_ok hk1 2
-  have h3 : Ok (k / 100 % 100 / 10 % 10) := by
-    have e : k / 100 % 100 / 10 % 10 = k / 10 ^ 3 % 10 := by norm_num <;> omega
-    rw [e]; exact digit_ok hk1 3
-  -- the last four digits of k ^ 2 are those of (100 c + 88) ^ 2
-  have a0 : Ok ((100 * (k / 100 % 100) + 88) ^ 2 % 10000 % 10) := by
-    have e : k ^ 2 % 10000 % 10 = k ^ 2 / 10 ^ 0 % 10 := by norm_num <;> omega
-    rw [hsq, e]; exact digit_ok hk2 0
-  have a1 : Ok ((100 * (k / 100 % 100) + 88) ^ 2 % 10000 / 10 % 10) := by
-    have e : k ^ 2 % 10000 / 10 % 10 = k ^ 2 / 10 ^ 1 % 10 := by norm_num <;> omega
-    rw [hsq, e]; exact digit_ok hk2 1
-  have a2 : Ok ((100 * (k / 100 % 100) + 88) ^ 2 % 10000 / 100 % 10) := by
-    have e : k ^ 2 % 10000 / 100 % 10 = k ^ 2 / 10 ^ 2 % 10 := by norm_num <;> omega
-    rw [hsq, e]; exact digit_ok hk2 2
-  have a3 : Ok ((100 * (k / 100 % 100) + 88) ^ 2 % 10000 / 1000 % 10) := by
-    have e : k ^ 2 % 10000 / 1000 % 10 = k ^ 2 / 10 ^ 3 % 10 := by norm_num <;> omega
-    rw [hsq, e]; exact digit_ok hk2 3
-  have hc := finite_check (k / 100 % 100) (by omega) h2 h3 a0 a1 a2 a3
-  omega
+  rcases hk with ⟨hk1, hk2⟩
+  have h1000 : k % 1000 = 88 := by
+    by_cases hlt : k < 100
+    · omega
+    · have hd2_mem : (k / 100) % 10 ∈ Nat.digits 10 k :=
+        div_pow_mod_mem_digits k 2 (by omega)
+      have hd2_opt := hk1 ((k / 100) % 10) hd2_mem
+      have hsq_ge : 10 ^ 2 ≤ k ^ 2 := by nlinarith
+      have hsq2_mem : (k ^ 2 / 100) % 10 ∈ Nat.digits 10 (k ^ 2) :=
+        div_pow_mod_mem_digits (k ^ 2) 2 hsq_ge
+      have hsq2_opt := hk2 ((k ^ 2 / 100) % 10) hsq2_mem
+      rcases hd2_opt with hd0 | hd4 | hd7 | hd8
+      · omega
+      · have hmod1000 : k % 1000 = 488 := by omega
+        have hsq_mod : (k ^ 2) % 1000 = (488 ^ 2) % 1000 := by
+          calc (k ^ 2) % 1000 = ((k % 1000) ^ 2) % 1000 := Nat.pow_mod k 2 1000
+          _ = (488 ^ 2) % 1000 := by rw [hmod1000]
+        have hdig : (k ^ 2 / 100) % 10 = 1 := by omega
+        rw [hdig] at hsq2_opt
+        omega
+      · have hmod1000 : k % 1000 = 788 := by omega
+        have hsq_mod : (k ^ 2) % 1000 = (788 ^ 2) % 1000 := by
+          calc (k ^ 2) % 1000 = ((k % 1000) ^ 2) % 1000 := Nat.pow_mod k 2 1000
+          _ = (788 ^ 2) % 1000 := by rw [hmod1000]
+        have hdig : (k ^ 2 / 100) % 10 = 9 := by omega
+        rw [hdig] at hsq2_opt
+        omega
+      · have hmod1000 : k % 1000 = 888 := by omega
+        have hsq_mod : (k ^ 2) % 1000 = (888 ^ 2) % 1000 := by
+          calc (k ^ 2) % 1000 = ((k % 1000) ^ 2) % 1000 := Nat.pow_mod k 2 1000
+          _ = (888 ^ 2) % 1000 := by rw [hmod1000]
+        have hdig : (k ^ 2 / 100) % 10 = 5 := by omega
+        rw [hdig] at hsq2_opt
+        omega
+  by_cases hlt3 : k < 1000
+  · omega
+  · have hd3_mem : (k / 1000) % 10 ∈ Nat.digits 10 k :=
+      div_pow_mod_mem_digits k 3 (by omega)
+    have hd3_opt := hk1 ((k / 1000) % 10) hd3_mem
+    have hsq_ge3 : 10 ^ 3 ≤ k ^ 2 := by nlinarith
+    have hsq3_mem : (k ^ 2 / 1000) % 10 ∈ Nat.digits 10 (k ^ 2) :=
+      div_pow_mod_mem_digits (k ^ 2) 3 hsq_ge3
+    have hsq3_opt := hk2 ((k ^ 2 / 1000) % 10) hsq3_mem
+    rcases hd3_opt with hd0 | hd4 | hd7 | hd8
+    · omega
+    · have hmod10000 : k % 10000 = 4088 := by omega
+      have hsq_mod : (k ^ 2) % 10000 = (4088 ^ 2) % 10000 := by
+        calc (k ^ 2) % 10000 = ((k % 10000) ^ 2) % 10000 := Nat.pow_mod k 2 10000
+        _ = (4088 ^ 2) % 10000 := by rw [hmod10000]
+      have hdig : (k ^ 2 / 1000) % 10 = 1 := by omega
+      rw [hdig] at hsq3_opt
+      omega
+    · have hmod10000 : k % 10000 = 7088 := by omega
+      have hsq_mod : (k ^ 2) % 10000 = (7088 ^ 2) % 10000 := by
+        calc (k ^ 2) % 10000 = ((k % 10000) ^ 2) % 10000 := Nat.pow_mod k 2 10000
+        _ = (7088 ^ 2) % 10000 := by rw [hmod10000]
+      have hdig : (k ^ 2 / 1000) % 10 = 9 := by omega
+      rw [hdig] at hsq3_opt
+      omega
+    · have hmod10000 : k % 10000 = 8088 := by omega
+      have hsq_mod : (k ^ 2) % 10000 = (8088 ^ 2) % 10000 := by
+        calc (k ^ 2) % 10000 = ((k % 10000) ^ 2) % 10000 := Nat.pow_mod k 2 10000
+        _ = (8088 ^ 2) % 10000 := by rw [hmod10000]
+      have hdig : (k ^ 2 / 1000) % 10 = 5 := by omega
+      rw [hdig] at hsq3_opt
+      omega
